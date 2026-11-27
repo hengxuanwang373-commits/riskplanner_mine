@@ -47,6 +47,7 @@ class MeanfuserConfig:
 
     # image encoder architecture
     image_architecture: str = "resnet34"
+    image_pretrained: bool = True
     resnet18_ckpt_path: str = "xxx/resnet18_model.bin"
     resnet34_ckpt_path: str = "xxx/resnet34_model.bin"
     resnet50_ckpt_path: str = "xxx/resnet50_model.bin"
@@ -120,6 +121,38 @@ class MeanfuserConfig:
     meanflow_loss_weight: float = 7.0
     arm_loss_weight: float = 2.0
 
+    # Vector road boundaries in ego-frame meters
+    use_road_boundary: bool = False
+    train_road_boundary_only: bool = False
+    road_boundary_front_only: bool = False
+    road_boundary_num_points: int = 20
+    road_boundary_max_instances: int = 32
+    road_boundary_num_queries: int = 32
+    road_boundary_query_margin: float = 10.0
+    road_boundary_min_scale: float = 0.05
+    road_boundary_exist_pos_weight: float = 4.0
+    road_boundary_exist_loss_weight: float = 1.0
+    road_boundary_nll_loss_weight: float = 1.0
+
+    # Current-frame vehicle detection
+    use_od: bool = False
+    use_od_keypoint_laplace: bool = False
+    od_keypoint_min_scale: float = 0.05
+    od_center_nll_weight: float = 1.0
+    od_corner_nll_weight: float = 1.0
+    train_od_only: bool = False
+    od_train_camera_fov_only: bool = False
+    train_perception_only: bool = False
+    od_num_queries: int = 30
+    od_exist_loss_weight: float = 1.0
+    od_center_loss_weight: float = 1.0
+    od_size_loss_weight: float = 1.0
+    od_heading_loss_weight: float = 1.0
+
+    @property
+    def train_auxiliary_only(self) -> bool:
+        return self.train_road_boundary_only or self.train_od_only or self.train_perception_only
+
     # BEV mapping
     bev_semantic_classes = {
         1: ("polygon", [SemanticMapLayer.LANE, SemanticMapLayer.INTERSECTION]),  # road
@@ -150,6 +183,22 @@ class MeanfuserConfig:
     @property
     def bev_semantic_frame(self) -> Tuple[int, int]:
         return (self.bev_pixel_height, self.bev_pixel_width)
+
+    @property
+    def bev_bounds(self) -> Tuple[float, float, float, float]:
+        """Ego-frame extent shared by OD and the vector map by default."""
+        return (
+            float(self.lidar_min_x), float(self.lidar_min_y),
+            float(self.lidar_max_x), float(self.lidar_max_y),
+        )
+
+    @property
+    def road_boundary_bounds(self) -> Tuple[float, float, float, float]:
+        """Allow explicit reproduction of checkpoints from the forward-only map head."""
+        if not self.road_boundary_front_only:
+            return self.bev_bounds
+        half_width = self.bev_pixel_width * self.bev_pixel_size / 2
+        return (0.0, -half_width, self.bev_pixel_height * self.bev_pixel_size, half_width)
 
     @property
     def bev_radius(self) -> float:

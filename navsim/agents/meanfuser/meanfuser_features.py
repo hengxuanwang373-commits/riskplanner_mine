@@ -3,7 +3,8 @@ import numpy as np
 import numpy.typing as npt
 import torch
 from shapely import affinity
-from shapely.geometry import Polygon, LineString
+from shapely.geometry import Polygon, LineString, box
+from shapely.ops import linemerge, substring, unary_union
 from torchvision import transforms
 from enum import IntEnum
 from typing import Any, Dict, List, Tuple
@@ -22,6 +23,7 @@ from navsim.planning.training.abstract_feature_target_builder import (
 
 from navsim.agents.meanfuser.meanfuser_config import MeanfuserConfig
 from navsim.agents.meanfuser.utils import BoundingBox2DIndex
+from navsim.agents.meanfuser.od_camera_fov import CAMERA_CROPS, crop_image
 
 
 class MFFeatureBuilder(AbstractFeatureBuilder):
@@ -66,11 +68,8 @@ class MFFeatureBuilder(AbstractFeatureBuilder):
         for camera in cameras:
             image = camera.cam_l0.image
             if image is not None and image.size > 0 and np.any(image):
-                l0 = camera.cam_l0.image[28:-28, 416:-416]
-                f0 = camera.cam_f0.image[28:-28]
-                r0 = camera.cam_r0.image[28:-28, 416:-416]
-                # stitch l0, f0, r0 images
-                stitched_image = np.concatenate([l0, f0, r0], axis=1)  # 1024*4096*3
+                cropped = [crop_image(getattr(camera, name).image, margin) for name, margin in CAMERA_CROPS]
+                stitched_image = np.concatenate(cropped, axis=1)
                 resized_image = cv2.resize(stitched_image, (self._config.camera_width, self._config.camera_height))
                 tensor_image = transforms.ToTensor()(resized_image)
                 image_list.append(tensor_image)
@@ -128,6 +127,14 @@ class MFTargetBuilder(AbstractTargetBuilder):
 
     def get_unique_name(self) -> str:
         """Inherited, see superclass."""
+        if self._config.use_road_boundary:
+            config = self._config
+            bounds = "_".join(map(str, config.road_boundary_bounds))
+            return (
+                f"transfuser_target_road_boundary_v1_p{config.road_boundary_num_points}"
+                f"_m{config.road_boundary_max_instances}_bounds{bounds}"
+                f"_margin{config.road_boundary_query_margin}"
+            )
         return "transfuser_target"
 
     def compute_targets(self, scene: Scene) -> Dict[str, torch.Tensor]:
@@ -143,12 +150,96 @@ class MFTargetBuilder(AbstractTargetBuilder):
         agent_states, agent_labels = self._compute_agent_targets(annotations)
         bev_semantic_map = self._compute_bev_semantic_map(annotations, scene.map_api, ego_pose)
 
-        return {
+        targets = {
             "trajectory": trajectory,
             "agent_states": agent_states,
             "agent_labels": agent_labels,
             "bev_semantic_map": bev_semantic_map,
         }
+        if self._config.use_road_boundary:
+            points, valid_mask = self._compute_road_boundary_targets(scene.map_api, ego_pose)
+            targets["road_boundary_points"] = points
+            targets["road_boundary_valid_mask"] = valid_mask
+        return targets
+
+    def _compute_road_boundary_targets(
+            self, map_api: AbstractMap, ego_pose: StateSE2
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Sample the boundaries of the union of local drivable surfaces."""
+        config = self._config
+        bounds = config.road_boundary_bounds
+        min_x, min_y, max_x, max_y = bounds
+        radius = np.hypot(max(abs(min_x), abs(max_x)), max(abs(min_y), abs(max_y)))
+        # nuPlan v1 does not expose DRIVABLE_AREA as a proximal map object.
+        layers = [
+            SemanticMapLayer.ROADBLOCK,
+            SemanticMapLayer.LANE,
+            SemanticMapLayer.LANE_CONNECTOR,
+            SemanticMapLayer.INTERSECTION,
+            SemanticMapLayer.CARPARK_AREA,
+        ]
+        objects = map_api.get_proximal_map_objects(
+            ego_pose.point, radius + config.road_boundary_query_margin, layers
+        )
+        polygons = []
+        for layer in layers:
+            for obj in objects[layer]:
+                polygon = obj.polygon
+                polygons.append(polygon if polygon.is_valid else polygon.buffer(0))
+        drivable = unary_union(polygons)
+        bev = box(*bounds)
+        segments = []
+        for polygon in self._geometry_parts(drivable, "Polygon"):
+            for ring in (polygon.exterior, *polygon.interiors):
+                local = self._geometry_local_coords(LineString(ring.coords), ego_pose)
+                clipped = list(self._geometry_parts(local.intersection(bev), "LineString"))
+                if len(clipped) > 1:
+                    # Rejoin pieces split at the original ring's start vertex.
+                    clipped = self._geometry_parts(linemerge(clipped), "LineString")
+                for line in clipped:
+                    if line.length == 0:
+                        continue
+                    if line.is_closed:
+                        segments.extend(self._split_boundary_ring(line))
+                    else:
+                        segments.append(line)
+
+        # Keep the longest visible segments. Canonicalize endpoints to break ties.
+        ordered = []
+        for line in segments:
+            coords = tuple(line.coords)
+            ordered.append((-line.length, min(coords, coords[::-1])))
+        ordered.sort()
+        shape = (config.road_boundary_max_instances, config.road_boundary_num_points, 2)
+        points = torch.zeros(shape, dtype=torch.float32)
+        valid_mask = torch.zeros(config.road_boundary_max_instances, dtype=torch.bool)
+        for index, (_, coords) in enumerate(ordered[:config.road_boundary_max_instances]):
+            line = LineString(coords)
+            distances = np.linspace(0.0, line.length, config.road_boundary_num_points)
+            samples = [line.interpolate(distance).coords[0][:2] for distance in distances]
+            points[index] = torch.tensor(samples, dtype=points.dtype)
+            valid_mask[index] = True
+        return points, valid_mask
+
+    @staticmethod
+    def _geometry_parts(geometry, geom_type):
+        if geometry.is_empty:
+            return
+        if geometry.geom_type == geom_type:
+            yield geometry
+        elif geometry.geom_type.startswith("Multi") or geometry.geom_type == "GeometryCollection":
+            for part in geometry.geoms:
+                yield from MFTargetBuilder._geometry_parts(part, geom_type)
+
+    @staticmethod
+    def _split_boundary_ring(line: LineString) -> Tuple[LineString, LineString]:
+        """Start at the smallest (x, y) vertex and cut again halfway by arclength."""
+        coords = list(line.coords)[:-1]
+        start = min(range(len(coords)), key=coords.__getitem__)
+        coords = coords[start:] + coords[:start]
+        ring = LineString(coords + coords[:1])
+        half = ring.length / 2
+        return substring(ring, 0, half), substring(ring, half, ring.length)
 
     def _compute_agent_targets(self, annotations: Annotations) -> Tuple[torch.Tensor, torch.Tensor]:
         """
@@ -158,12 +249,8 @@ class MFTargetBuilder(AbstractTargetBuilder):
         """
 
         max_agents = self._config.num_bounding_boxes
+        min_x, min_y, max_x, max_y = self._config.bev_bounds
         agent_states_list: List[npt.NDArray[np.float32]] = []
-
-        def _xy_in_lidar(x: float, y: float, config: MeanfuserConfig) -> bool:
-            return (config.lidar_min_x <= x <= config.lidar_max_x) and (
-                    config.lidar_min_y <= y <= config.lidar_max_y
-            )
 
         for box, name in zip(annotations.boxes, annotations.names):
             box_x, box_y, box_heading, box_length, box_width = (
@@ -174,7 +261,7 @@ class MFTargetBuilder(AbstractTargetBuilder):
                 box[BoundingBoxIndex.WIDTH],
             )
 
-            if name == "vehicle" and _xy_in_lidar(box_x, box_y, self._config):
+            if name == "vehicle" and min_x <= box_x <= max_x and min_y <= box_y <= max_y:
                 agent_states_list.append(
                     np.array([box_x, box_y, box_heading, box_length, box_width], dtype=np.float32)
                 )

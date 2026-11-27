@@ -123,6 +123,7 @@ def main(cfg: DictConfig) -> None:
     :param cfg: omegaconf dictionary
     """
     build_logger(cfg)
+    pl.seed_everything(cfg.seed, workers=True)
 
     # gpu inference
     agent: AbstractAgent = instantiate(cfg.agent)
@@ -166,24 +167,26 @@ def main(cfg: DictConfig) -> None:
         return_predictions=True
     )
 
-    dist.barrier()
-    all_predictions = [None for _ in range(dist.get_world_size())]
-
     if dist.is_initialized():
+        all_predictions = [None for _ in range(dist.get_world_size())]
         dist.all_gather_object(all_predictions, predictions)
+        if dist.get_rank() != 0:
+            return
     else:
-        all_predictions.append(predictions)
-
-    if dist.get_rank() != 0:
-        return None
+        all_predictions = [predictions]
 
     merged_predictions = {}
     for proc_prediction in all_predictions:
         for d in proc_prediction:
             merged_predictions.update(d)
 
-    dump_path = os.path.join(os.path.dirname(cfg.output_dir), cfg.agent.checkpoint_path.split('/')[-1].split('.ckpt')[-2] + '.pkl')
-    pickle.dump(merged_predictions, open(dump_path, 'wb'))
+    missing_predictions = set(tokens_to_evaluate) - merged_predictions.keys()
+    if missing_predictions:
+        raise RuntimeError(f"Missing predictions for {len(missing_predictions)} evaluation scenes")
+
+    dump_path = Path(cfg.output_dir) / f"{Path(cfg.agent.checkpoint_path).stem}.pkl"
+    with dump_path.open("wb") as output:
+        pickle.dump(merged_predictions, output)
     print(f'Subscore/Trajectories saved to {dump_path}')
 
     data_points = [

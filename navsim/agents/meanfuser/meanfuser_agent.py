@@ -49,8 +49,14 @@ class MeanfuserAgent(AbstractAgent):
         self.meanfuser_model = MeanfuserModel(config)
         self.max_epochs = max_epochs
 
-        from navsim.agents.meanfuser.pdm_score import ComputePDMScore
-        self.pdm_score_computer = ComputePDMScore(cache_path='navtest_v1_metric_cache')
+        self.pdm_score_computer = None
+        if config.train_auxiliary_only:
+            if not checkpoint_path:
+                raise ValueError("Head-only training requires agent.checkpoint_path")
+            self.initialize()
+        else:
+            from navsim.agents.meanfuser.pdm_score import ComputePDMScore
+            self.pdm_score_computer = ComputePDMScore(cache_path='navtest_v1_metric_cache')
 
     def name(self) -> str:
         """Inherited, see superclass."""
@@ -58,8 +64,26 @@ class MeanfuserAgent(AbstractAgent):
 
     def initialize(self) -> None:
         """Inherited, see superclass."""
-        state_dict: Dict[str, Any] = torch.load(self._checkpoint_path, map_location=torch.device("cpu"))["state_dict"]
-        self.load_state_dict({k.replace("agent.", ""): v for k, v in state_dict.items()}, strict=True)
+        state_dict: Dict[str, Any] = torch.load(self._checkpoint_path, map_location="cpu", weights_only=False)["state_dict"]
+        state_dict = {k.removeprefix("agent."): v for k, v in state_dict.items()}
+        current = self.state_dict()
+        config = self._config
+        map_prefix = "meanfuser_model._vector_map_head."
+        od_prefix = "meanfuser_model._od_head."
+        if config.train_od_only and not config.use_road_boundary:
+            # A road-boundary checkpoint can also supply the shared MeanFuser weights.
+            state_dict = {k: v for k, v in state_dict.items() if not k.startswith(map_prefix)}
+        new_prefixes = []
+        if config.train_road_boundary_only or config.train_perception_only:
+            new_prefixes.append(map_prefix)
+        if config.train_od_only or config.train_perception_only:
+            new_prefixes.extend((od_prefix, f"{od_prefix}keypoint_scale."))
+        # An entire new head or the entire new scale layer may be absent from a warm-start checkpoint.
+        for prefix in new_prefixes:
+            keys = {k for k in current if k.startswith(prefix)}
+            if keys.isdisjoint(state_dict):
+                state_dict.update({k: current[k] for k in keys})
+        self.load_state_dict(state_dict, strict=True)
         print(f"Loaded model from {self._checkpoint_path}")
 
     def get_sensor_config(self) -> SensorConfig:
@@ -73,7 +97,7 @@ class MeanfuserAgent(AbstractAgent):
             cam_r1=[3],
             cam_r2=[],
             cam_b0=[],
-            lidar_pc=[],
+            lidar_pc=[3],
         )
 
     def get_target_builders(self) -> List[AbstractTargetBuilder]:
@@ -102,6 +126,9 @@ class MeanfuserAgent(AbstractAgent):
         return loss_dict
 
     def get_optimizers(self) -> Union[Optimizer, Dict[str, Union[Optimizer, LRScheduler]]]:
+        if self._config.train_auxiliary_only:
+            trainable = (parameter for parameter in self.meanfuser_model.parameters() if parameter.requires_grad)
+            return torch.optim.AdamW(trainable, lr=self._lr, weight_decay=self._config.weight_decay)
         
         if self._config.scheduler_type == 'constant':
             return torch.optim.Adam(self.meanfuser_model.parameters(), lr=self._lr)
@@ -142,9 +169,14 @@ class MeanfuserAgent(AbstractAgent):
         val_score = "val_score"
         filename = "{epoch:02d}-{val_score:.4f}"
         mode='max'
+        if self._config.train_auxiliary_only:
+            val_score = "val_loss"
+            filename = "{epoch:02d}-{val_loss:.4f}"
+            mode = "min"
 
         ckpt_callback = ModelCheckpoint(
             save_top_k=10,
+            save_last=self._config.train_perception_only,
             monitor=val_score,
             mode=mode,
             dirpath=f"{self._config.output_dir}/",

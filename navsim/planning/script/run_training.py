@@ -6,7 +6,7 @@ import datetime
 import numpy as np
 import hydra
 from hydra.utils import instantiate
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader
 import pytorch_lightning as pl
 # import wandb
@@ -120,13 +120,26 @@ def main(cfg: DictConfig) -> None:
             log_names=cfg.train_logs,
             is_training=True,
         )
+        boundary_only = OmegaConf.select(cfg, "agent.config.train_road_boundary_only", default=False)
+        od_only = OmegaConf.select(cfg, "agent.config.train_od_only", default=False)
+        perception_only = OmegaConf.select(cfg, "agent.config.train_perception_only", default=False)
         val_data = CacheOnlyDataset(
             cache_path=cfg.cache_path,
             feature_builders=agent.get_feature_builders(),
             target_builders=agent.get_target_builders(),
-            log_names=cfg.test_logs,
+            log_names=cfg.val_logs if boundary_only or od_only or perception_only else cfg.test_logs,
             is_training=False,
         )
+        if (boundary_only or perception_only) and (not len(train_data) or not len(val_data)):
+            raise ValueError(
+                "No road-boundary training or validation samples found. "
+                "Build the navtrain cache with use_road_boundary=true and the same target settings."
+            )
+        if od_only and (not len(train_data) or not len(val_data)):
+            raise ValueError(
+                "No OD training or validation samples found. Use an existing MeanFuser navtrain cache "
+                "with agent_states and agent_labels, and match its use_road_boundary setting."
+            )
     else:
         logger.info("Building SceneLoader")
         train_data, val_data = build_datasets(cfg, agent)

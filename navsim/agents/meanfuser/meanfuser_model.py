@@ -16,6 +16,8 @@ from navsim.agents.meanfuser.utils import HORIZON, ACTION_DIM_DELTA, ACTION_DIM_
 from navsim.agents.meanfuser.modules import SimpleDiffusionTransformer, SemanticMapHead
 from navsim.agents.meanfuser.meanfuser_backbone import ResNetBackbone
 from navsim.agents.meanfuser.arm_model import ARMModel
+from navsim.agents.meanfuser.vector_map_head import VectorMapHead, road_boundary_losses
+from navsim.agents.meanfuser.od_head import ODHead, od_losses
 
 
 class MeanFlowHead(nn.Module):
@@ -256,24 +258,51 @@ class MeanfuserModel(nn.Module):
         self._meanflow_head = MeanFlowHead(config)
         self._semantic_map_head = SemanticMapHead(config)
         self._arm_model_head = ARMModel(config)
+        self._vector_map_head = VectorMapHead(config) if config.use_road_boundary else None
+        self._od_head = ODHead(config) if config.use_od else None
+        if sum((config.train_road_boundary_only, config.train_od_only, config.train_perception_only)) > 1:
+            raise ValueError("Select one head-only training mode")
+        if (config.train_od_only or config.train_perception_only) and self._od_head is None:
+            raise ValueError("OD head-only training requires use_od")
+        if (config.train_road_boundary_only or config.train_perception_only) and self._vector_map_head is None:
+            raise ValueError("Road boundary head-only training requires use_road_boundary")
+        if config.train_auxiliary_only:
+            self.requires_grad_(False)
+            for head in self._active_training_heads:
+                head.requires_grad_(True)
+            self.train(self.training)
 
-    def encoder(self, features, targets):
+    @property
+    def _active_training_heads(self):
+        if self._config.train_perception_only:
+            return self._vector_map_head, self._od_head
+        return (self._od_head,) if self._config.train_od_only else (self._vector_map_head,)
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if self._config.train_auxiliary_only:
+            active_heads = self._active_training_heads
+            for child in self.children():
+                if child not in active_heads:
+                    child.eval()
+        return self
+
+    def _encode_bev(self, features):
         camera_feature: torch.Tensor = features["camera_feature"]
-        status_feature: torch.Tensor = features["status_feature"]
-
         if isinstance(camera_feature, list):
             camera_feature = camera_feature[-1]
+        lidar_feature = None if self._config.latent else features["lidar_feature"]
+        return self._backbone(camera_feature, lidar_feature)
+
+    def encoder(self, features, targets):
+        status_feature: torch.Tensor = features["status_feature"]
         if isinstance(status_feature, list):
             status_feature = status_feature[-1]
-        if self._config.latent:
-            lidar_feature = None
-        else:
-            lidar_feature: torch.Tensor = features["lidar_feature"]
 
         batch_size = status_feature.shape[0]
         encoder_output = {}
        
-        bev_feature_upscale, bev_feature, _ = self._backbone(camera_feature, lidar_feature)
+        bev_feature_upscale, bev_feature, _ = self._encode_bev(features)
         
         encoder_output['bev_feature_upscale'] = bev_feature_upscale.clone()
         cross_bev_feature = bev_feature_upscale
@@ -306,8 +335,37 @@ class MeanfuserModel(nn.Module):
 
     def get_meanfuser_loss(self, predictions, targets):
         results = {}
-        encoder_output = predictions.pop('encoder_output')
+        od_total = 0
+        if self._od_head is not None and not self._config.train_road_boundary_only:
+            od_targets = targets
+            if self._config.od_train_camera_fov_only:
+                valid = targets["agent_labels"].bool() & targets["agent_fov_mask"].bool()
+                od_targets = {**targets, "agent_labels": valid}
+            losses = od_losses(predictions, od_targets)
+            results.update(losses)
+            if self._config.use_od_keypoint_laplace:
+                position_loss = (self._config.od_center_nll_weight * losses["od_center_nll"]
+                                 + self._config.od_corner_nll_weight * losses["od_corner_nll"])
+            else:
+                position_loss = self._config.od_center_loss_weight * losses["od_center_loss"]
+            od_total = (
+                self._config.od_exist_loss_weight * losses["od_exist_loss"]
+                + position_loss
+                + self._config.od_size_loss_weight * losses["od_size_loss"]
+                + self._config.od_heading_loss_weight * losses["od_heading_loss"]
+            )
+        if self._config.train_od_only:
+            return {**results, "loss": od_total}
 
+        if self._vector_map_head is not None:
+            exist, nll = road_boundary_losses(predictions, targets, self._config.road_boundary_exist_pos_weight)
+            results["road_boundary_exist_loss"] = self._config.road_boundary_exist_loss_weight * exist
+            results["road_boundary_nll_loss"] = self._config.road_boundary_nll_loss_weight * nll
+        if self._config.train_road_boundary_only or self._config.train_perception_only:
+            results["loss"] = results["road_boundary_exist_loss"] + results["road_boundary_nll_loss"] + od_total
+            return results
+
+        encoder_output = predictions.pop('encoder_output')
         meanflow_loss = self._meanflow_head(encoder_output, targets['trajectory'])
         arm_loss = self._arm_model_head.get_arm_loss(predictions, targets)
         bev_semantic_loss, bev_semantic_map = self._semantic_map_head(encoder_output['bev_feature_upscale'], targets)
@@ -315,6 +373,10 @@ class MeanfuserModel(nn.Module):
         loss = self._config.meanflow_loss_weight * meanflow_loss \
                + self._config.arm_loss_weight * arm_loss \
                + self._config.bev_semantic_loss_weight * bev_semantic_loss
+        if self._vector_map_head is not None:
+            loss = loss + results["road_boundary_exist_loss"] + results["road_boundary_nll_loss"]
+        if self._od_head is not None:
+            loss = loss + od_total
         
         results.update({
             "loss": loss,
@@ -325,15 +387,23 @@ class MeanfuserModel(nn.Module):
 
         return results
 
-    def forward(self, features, targets) -> Dict[str, torch.Tensor]:
+    def forward(self, features, targets=None) -> Dict[str, torch.Tensor]:
+        if self._config.train_perception_only:
+            bev_feature, _, _ = self._encode_bev(features)
+            return {**self._vector_map_head(bev_feature), **self._od_head(bev_feature)}
+
         results = {}
         
         # Context Encoder
         encoder_output = self.encoder(features, targets)
         results['encoder_output'] = encoder_output
+        if self._vector_map_head is not None:
+            results.update(self._vector_map_head(encoder_output["bev_feature_upscale"]))
+        if self._od_head is not None:
+            results.update(self._od_head(encoder_output["bev_feature_upscale"]))
 
         # Multi-modal Sample
-        trajectorys = self._meanflow_head.sample(encoder_output, targets['trajectory'])
+        trajectorys = self._meanflow_head.sample(encoder_output)
         results.update(trajectorys)
 
         arm_model_output = self._arm_model_head(trajectorys, encoder_output)

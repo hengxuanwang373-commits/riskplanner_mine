@@ -6,6 +6,16 @@ from enum import IntEnum
 from navsim.agents.meanfuser.meanfuser_config import MeanfuserConfig
 
 
+def positioned_bev_tokens(bev_feature: Tensor, input_proj: nn.Module, position_proj: nn.Module) -> Tensor:
+    """Project BEV cells and add an embedding of their normalized grid positions."""
+    height, width = bev_feature.shape[-2:]
+    rows = (torch.arange(height, device=bev_feature.device) + 0.5) / height
+    cols = (torch.arange(width, device=bev_feature.device) + 0.5) / width
+    grid = torch.stack(torch.meshgrid(rows, cols, indexing="ij"), dim=-1).reshape(-1, 2)
+    tokens = input_proj(bev_feature.flatten(2).transpose(1, 2))
+    return tokens + position_proj(grid.to(tokens.dtype) * 2 - 1)
+
+
 HORIZON = 8
 ACTION_DIM_DELTA = 4
 ACTION_DIM_ORI = 3

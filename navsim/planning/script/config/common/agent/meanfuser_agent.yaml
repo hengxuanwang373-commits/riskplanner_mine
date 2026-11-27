@@ -15,6 +15,32 @@ config:
 
   output_dir: None
 
+  use_road_boundary: false
+  train_road_boundary_only: false
+  road_boundary_front_only: false
+  road_boundary_num_points: 20
+  road_boundary_max_instances: 32
+  road_boundary_num_queries: 32
+  road_boundary_query_margin: 10.0
+  road_boundary_min_scale: 0.05
+  road_boundary_exist_pos_weight: 4.0
+  road_boundary_exist_loss_weight: 1.0
+  road_boundary_nll_loss_weight: 1.0
+
+  use_od: false
+  use_od_keypoint_laplace: false
+  od_keypoint_min_scale: 0.05
+  od_center_nll_weight: 1.0
+  od_corner_nll_weight: 1.0
+  train_od_only: false
+  od_train_camera_fov_only: false
+  train_perception_only: false
+  od_num_queries: 30
+  od_exist_loss_weight: 1.0
+  od_center_loss_weight: 1.0
+  od_size_loss_weight: 1.0
+  od_heading_loss_weight: 1.0
+
   trajectory_sampling:
     _target_: nuplan.planning.simulation.trajectory.trajectory_sampling.TrajectorySampling
     _convert_: 'all'

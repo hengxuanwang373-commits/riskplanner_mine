@@ -14,8 +14,12 @@ class ResNetBackbone(nn.Module):
         super().__init__()
         self.config = config
         try:
-            self.image_encoder = timm.create_model(config.image_architecture, pretrained=True, features_only=True)
+            self.image_encoder = timm.create_model(
+                config.image_architecture, pretrained=config.image_pretrained, features_only=True
+            )
         except Exception as e:
+            if not config.image_pretrained:
+                raise
             print(f"Failed to load image encoder with error: {e}")
             if config.image_architecture.lower() == "resnet34":
                 resnet_ckpt_path = config.resnet34_ckpt_path

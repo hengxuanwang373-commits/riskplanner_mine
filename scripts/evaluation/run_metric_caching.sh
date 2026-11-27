@@ -1,7 +1,7 @@
 export HYDRA_FULL_ERROR=1
 # export OPENBLAS_CORETYPE=HASWELL  # If using NVIDIA H20 GPU, uncomment this line
 
-NAVSIM_WORKSPACE="xxx/navsim_workspace"
+NAVSIM_WORKSPACE="${NAVSIM_WORKSPACE:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)}"
 export NUPLAN_MAP_VERSION="nuplan-maps-v1.0"
 export NAVSIM_DEVKIT_ROOT="${NAVSIM_WORKSPACE}/MeanFuser"
 export NAVSIM_EXP_ROOT="${NAVSIM_WORKSPACE}/MeanFuser/exp"
