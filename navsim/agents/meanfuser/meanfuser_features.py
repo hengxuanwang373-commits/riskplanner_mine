@@ -167,6 +167,19 @@ class MFTargetBuilder(AbstractTargetBuilder):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Sample the boundaries of the union of local drivable surfaces."""
         config = self._config
+        polylines = self._road_boundary_polylines(map_api, ego_pose)
+        shape = (config.road_boundary_max_instances, config.road_boundary_num_points, 2)
+        points = torch.zeros(shape, dtype=torch.float32)
+        valid_mask = torch.zeros(config.road_boundary_max_instances, dtype=torch.bool)
+        for index, line in enumerate(polylines[:config.road_boundary_max_instances]):
+            distances = np.linspace(0.0, line.length, config.road_boundary_num_points)
+            samples = [line.interpolate(distance).coords[0][:2] for distance in distances]
+            points[index] = torch.tensor(samples, dtype=points.dtype)
+            valid_mask[index] = True
+        return points, valid_mask
+
+    def _road_boundary_polylines(self, map_api, ego_pose):
+        config = self._config
         bounds = config.road_boundary_bounds
         min_x, min_y, max_x, max_y = bounds
         radius = np.hypot(max(abs(min_x), abs(max_x)), max(abs(min_y), abs(max_y)))
@@ -210,16 +223,7 @@ class MFTargetBuilder(AbstractTargetBuilder):
             coords = tuple(line.coords)
             ordered.append((-line.length, min(coords, coords[::-1])))
         ordered.sort()
-        shape = (config.road_boundary_max_instances, config.road_boundary_num_points, 2)
-        points = torch.zeros(shape, dtype=torch.float32)
-        valid_mask = torch.zeros(config.road_boundary_max_instances, dtype=torch.bool)
-        for index, (_, coords) in enumerate(ordered[:config.road_boundary_max_instances]):
-            line = LineString(coords)
-            distances = np.linspace(0.0, line.length, config.road_boundary_num_points)
-            samples = [line.interpolate(distance).coords[0][:2] for distance in distances]
-            points[index] = torch.tensor(samples, dtype=points.dtype)
-            valid_mask[index] = True
-        return points, valid_mask
+        return [LineString(coords) for _, coords in ordered]
 
     @staticmethod
     def _geometry_parts(geometry, geom_type):

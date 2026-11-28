@@ -1,0 +1,34 @@
+hydra:
+  run:
+    dir: ${output_dir}
+  job:
+    chdir: false
+
+dataset_root: ${oc.env:OPENSCENE_DATA_ROOT}
+split: mini
+mode: train
+output_dir: test/surround_perception/${now:%Y%m%d_%H%M%S}
+checkpoint: null
+resume_checkpoint: null
+seed: 123
+train_logs: null
+val_logs: null
+train_limit: null
+val_limit: null
+frame_stride: 1
+readable_only: false
+cache_in_memory: false
+batch_size: 2
+num_workers: 4
+model: {}
+trainer:
+  accelerator: gpu
+  devices: 1
+  precision: bf16-mixed
+  max_epochs: 20
+  check_val_every_n_epoch: 1
+  enable_progress_bar: true
+  accumulate_grad_batches: 1
+  gradient_clip_val: 5.0
+  num_sanity_val_steps: 0
+  log_every_n_steps: 10

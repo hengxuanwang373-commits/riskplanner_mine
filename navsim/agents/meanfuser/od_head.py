@@ -1,6 +1,6 @@
 """Current-frame, single-class BEV vehicle detection."""
 
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 from scipy.optimize import linear_sum_assignment
@@ -24,7 +24,7 @@ def box_keypoints(boxes: torch.Tensor) -> torch.Tensor:
 class ODHead(nn.Module):
     """Predict vehicle boxes as [x, y, heading, length, width] in the ego frame."""
 
-    def __init__(self, config: MeanfuserConfig):
+    def __init__(self, config: MeanfuserConfig, *, center_scale_floor: Optional[float] = None):
         super().__init__()
         if config.od_num_queries < max(1, config.num_bounding_boxes):
             raise ValueError("od_num_queries must cover every slot in agent_states")
@@ -50,8 +50,13 @@ class ODHead(nn.Module):
         with torch.no_grad():
             self.size.bias.copy_(torch.expm1(torch.tensor([4.5, 1.8])).log())
 
-        self.keypoint_scale = nn.Linear(width, 10) if config.use_od_keypoint_laplace else None
-        self.min_scale = config.od_keypoint_min_scale
+        self.center_scale = nn.Linear(width, 2) if center_scale_floor is not None else None
+        self.keypoint_scale = (
+            nn.Linear(width, 10) if self.center_scale is None and config.use_od_keypoint_laplace else None
+        )
+        self.min_scale = config.od_keypoint_min_scale if self.center_scale is None else center_scale_floor
+        if self.center_scale is not None and self.min_scale <= 0:
+            raise ValueError("center_scale_floor must be positive")
         if self.keypoint_scale is not None and self.min_scale <= 0:
             raise ValueError("od_keypoint_min_scale must be positive")
 
@@ -69,6 +74,8 @@ class ODHead(nn.Module):
             "od_boxes": torch.cat((centers, headings, sizes), dim=-1),
         }
 
+        if self.center_scale is not None:
+            outputs["od_center_scale"] = F.softplus(self.center_scale(instance_features).float()) + self.min_scale
         if self.keypoint_scale is not None:
             scales = self.keypoint_scale(instance_features).float().unflatten(-1, (5, 2))
             outputs["od_keypoint_scale"] = F.softplus(scales) + self.min_scale
