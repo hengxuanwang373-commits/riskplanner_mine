@@ -7,7 +7,7 @@ CAMERAS = ("cam_f0", "cam_l0", "cam_l1", "cam_l2", "cam_b0", "cam_r2", "cam_r1",
 
 @dataclass
 class SurroundPerceptionConfig:
-    camera_names: Tuple[str, ...] = ("cam_f0", "cam_l0", "cam_l1", "cam_b0", "cam_r1", "cam_r0")
+    camera_names: Tuple[str, ...] = CAMERAS
     image_height: int = 192
     image_width: int = 320
     bev_bounds: Tuple[float, float, float, float] = (-32., -32., 32., 32.)
