@@ -3,6 +3,7 @@ from scipy.optimize import linear_sum_assignment
 from torch.nn import functional as F
 
 from navsim.agents.meanfuser.od_head import match_od_boxes
+from navsim.agents.meanfuser.vector_map_head import road_boundary_losses
 
 from .camera_geometry import visible, xy_at_height
 
@@ -84,7 +85,7 @@ def match_boundaries(mu, gt, point_mask, matching_cost="ordered", *, return_reve
 def perception_losses(features, targets, pred, od_positive_weight=4., map_positive_weight=4.,
                       map_matching_cost="ordered", map_centroid_weight=0.,
                       map_bce_positive_max_distance=None, supervision_stats=None,
-                      compare_map_bce_gate=False, scale_anchor_weight=0.):
+                      compare_map_bce_gate=False, scale_anchor_weight=0., map_use_meanfuser_settings=False):
     losses = {}
     if "od_boxes" in pred:
         boxes, scale = pred["od_boxes"].float(), pred["od_center_scale"].float()
@@ -123,6 +124,10 @@ def perception_losses(features, targets, pred, od_positive_weight=4., map_positi
             penalty = scale_shrink_penalty(torch.cat(anchor_scales), torch.cat(references))
             losses["od_scale_anchor_loss"] = scale_anchor_weight * penalty.sum() / (2 * count)
     if "road_boundary_mu" in pred:
+        if map_use_meanfuser_settings:
+            exist, nll = road_boundary_losses(pred, targets, map_positive_weight)
+            losses.update(map_exist_loss=exist, map_point_nll=nll)
+            return losses
         mu, scale = pred["road_boundary_mu"].float(), pred["road_boundary_scale"].float()
         logits = pred["road_boundary_exist_logits"].float()
         existence = torch.zeros_like(logits)

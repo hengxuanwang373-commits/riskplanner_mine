@@ -68,7 +68,8 @@ class SurroundPerceptionAgent(AbstractAgent):
                                  map_bce_positive_max_distance=(
                                      self.config.road_boundary_bce_positive_max_distance if use_bce_gate else None),
                                  supervision_stats=supervision_stats, compare_map_bce_gate=compare_map_bce_gate,
-                                 scale_anchor_weight=scale_anchor_weight)
+                                 scale_anchor_weight=scale_anchor_weight,
+                                 map_use_meanfuser_settings=self.config.map_use_meanfuser_settings)
 
     def get_optimizers(self, total_steps=None):
         config = self.config

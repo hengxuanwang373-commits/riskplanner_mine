@@ -8,7 +8,7 @@ CAMERAS = ("cam_f0", "cam_l0", "cam_l1", "cam_l2", "cam_b0", "cam_r2", "cam_r1",
 
 @dataclass
 class SurroundPerceptionConfig:
-    camera_names: Tuple[str, ...] = CAMERAS
+    camera_names: Tuple[str, ...] = ("cam_f0", "cam_l0", "cam_l1", "cam_b0", "cam_r1", "cam_r0")
     image_height: int = 192
     image_width: int = 320
     bev_bounds: Tuple[float, float, float, float] = (-32., -32., 32., 32.)
@@ -38,6 +38,7 @@ class SurroundPerceptionConfig:
     road_boundary_bce_positive_max_distance: Optional[float] = None
     od_scale_calibration: Optional[Tuple[float, float, float]] = None
     scale_anchor_weight: float = 0.
+    map_use_meanfuser_settings: bool = False
 
     def __post_init__(self):
         if not self.camera_names or set(self.camera_names) - set(CAMERAS):
@@ -61,6 +62,14 @@ class SurroundPerceptionConfig:
                 raise ValueError("od_scale_calibration requires positive (range_m, near_alpha, far_alpha)")
         if not math.isfinite(self.scale_anchor_weight) or self.scale_anchor_weight < 0:
             raise ValueError("scale_anchor_weight must be finite and nonnegative")
+        if self.map_use_meanfuser_settings and (
+            self.map_matching_cost != "ordered"
+            or self.road_boundary_bce_positive_max_distance is not None
+            or self.road_boundary_centroid_loss_weight
+            or self.scale_anchor_weight
+        ):
+            raise ValueError("MeanFuser Map settings require ordered matching and disable the BCE gate, "
+                             "centroid loss, and scale anchors")
         if self.train_image_from not in ("frozen", "layer3", "layer4", "all"):
             raise ValueError("train_image_from must be frozen, layer3, layer4 or all")
         if self.od_center_min_scale <= 0 or not 0 < self.num_bounding_boxes <= self.od_num_queries:

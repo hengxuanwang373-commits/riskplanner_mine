@@ -1,5 +1,8 @@
+from dataclasses import replace
+
 from torch import nn
 
+from navsim.agents.meanfuser.meanfuser_config import MeanfuserConfig
 from navsim.agents.meanfuser.od_head import ODHead
 from navsim.agents.meanfuser.vector_map_head import VectorMapHead
 
@@ -11,7 +14,12 @@ class SurroundPerceptionModel(nn.Module):
         super().__init__()
         self.backbone = SurroundTransFuserBackbone(config)
         self.od_head = ODHead(config, center_scale_floor=config.od_center_min_scale) if config.task != "map" else None
-        self.map_head = VectorMapHead(config) if config.task != "od" else None
+        map_config = config
+        if config.map_use_meanfuser_settings and config.task != "od":
+            map_config = replace(config, tf_d_model=MeanfuserConfig.tf_d_model,
+                                 tf_d_ffn=MeanfuserConfig.tf_d_ffn, tf_num_head=MeanfuserConfig.tf_num_head,
+                                 tf_dropout=MeanfuserConfig.tf_dropout)
+        self.map_head = VectorMapHead(map_config) if config.task != "od" else None
         self.shape_report = {}
 
     def forward(self, features, *, scale_anchor_head_only=False):
