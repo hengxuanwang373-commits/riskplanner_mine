@@ -60,7 +60,7 @@ class ODHead(nn.Module):
         if self.keypoint_scale is not None and self.min_scale <= 0:
             raise ValueError("od_keypoint_min_scale must be positive")
 
-    def forward(self, bev_feature: torch.Tensor) -> Dict[str, torch.Tensor]:
+    def forward(self, bev_feature: torch.Tensor, *, scale_anchor_head_only=False) -> Dict[str, torch.Tensor]:
         memory = positioned_bev_tokens(bev_feature, self.input_proj, self.position_proj)
         queries = self.queries.weight.unsqueeze(0).expand(bev_feature.shape[0], -1, -1)
         instance_features = self.decoder(queries, memory)
@@ -76,6 +76,9 @@ class ODHead(nn.Module):
 
         if self.center_scale is not None:
             outputs["od_center_scale"] = F.softplus(self.center_scale(instance_features).float()) + self.min_scale
+            if scale_anchor_head_only:
+                anchor_scale = self.center_scale(instance_features.detach()).float()
+                outputs["od_anchor_scale"] = F.softplus(anchor_scale) + self.min_scale
         if self.keypoint_scale is not None:
             scales = self.keypoint_scale(instance_features).float().unflatten(-1, (5, 2))
             outputs["od_keypoint_scale"] = F.softplus(scales) + self.min_scale

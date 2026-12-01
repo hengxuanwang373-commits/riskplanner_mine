@@ -14,7 +14,7 @@ from pytorch_lightning.loggers import CSVLogger
 import torch
 from torch.utils.data import DataLoader
 
-from navsim.agents.surround_perception.dataset import SurroundDataset
+from navsim.agents.surround_perception.dataset import ScaleReferenceDataset, SurroundDataset
 from navsim.agents.surround_perception.metrics import PerceptionMetrics
 from navsim.agents.surround_perception.surround_perception_agent import SurroundPerceptionAgent
 from navsim.agents.surround_perception.surround_perception_config import SurroundPerceptionConfig
@@ -25,10 +25,11 @@ def save_json(path, value):
 
 
 class PerceptionTraining(pl.LightningModule):
-    def __init__(self, agent, output):
+    def __init__(self, agent, output, scale_anchor_weight=0.):
         super().__init__()
         self.agent = agent
         self.output = output
+        self.scale_anchor_weight = scale_anchor_weight
         self.step_start = None
         self.elapsed = []
         self.counts = {"train": [], "val": []}
@@ -39,10 +40,28 @@ class PerceptionTraining(pl.LightningModule):
 
     def _step(self, batch, stage):
         features, targets = batch
-        outputs = self.agent(features)
-        losses = self.agent.compute_loss(features, targets, outputs)
+        anchor_weight = self.scale_anchor_weight
+        outputs = self.agent(features, calibrate_od=False,
+                             scale_anchor_head_only=bool(anchor_weight and stage == "train"))
+        supervision = {}
+        losses = self.agent.compute_loss(features, targets, outputs,
+                                         supervision_stats=supervision, compare_map_bce_gate=stage == "val",
+                                         scale_anchor_weight=anchor_weight)
         loss = sum(value for key, value in losses.items() if not key.endswith("_mae"))
-        self.log_dict({f"{stage}/{key}": value for key, value in {**losses, "loss": loss}.items()},
+        legacy_map_bce = supervision.pop("map_exist_loss_legacy", None)
+        if anchor_weight:
+            common_loss = sum(value for key, value in losses.items()
+                              if not key.endswith(("_mae", "_scale_anchor_loss")))
+            supervision["loss_common"] = common_loss
+            if legacy_map_bce is not None:
+                supervision["map_exist_loss_legacy"] = legacy_map_bce
+                supervision["loss_legacy"] = common_loss + legacy_map_bce - losses["map_exist_loss"]
+        elif legacy_map_bce is not None:
+            supervision["loss_train_objective"] = loss
+            supervision["map_exist_loss_gated"] = losses["map_exist_loss"]
+            losses["map_exist_loss"] = legacy_map_bce
+            loss = sum(value for key, value in losses.items() if not key.endswith("_mae"))
+        self.log_dict({f"{stage}/{key}": value for key, value in {**losses, **supervision, "loss": loss}.items()},
                       on_step=stage == "train", on_epoch=True, sync_dist=True,
                       batch_size=len(features["images"]))
         if (stage == "train" and self.current_epoch == 0) or (
@@ -78,7 +97,10 @@ class PerceptionTraining(pl.LightningModule):
         self.elapsed.append(perf_counter() - self.step_start)
 
     def on_validation_epoch_start(self):
-        self.metrics = PerceptionMetrics(map_positive_weight=self.agent.config.road_boundary_exist_pos_weight)
+        config = self.agent.config
+        self.metrics = PerceptionMetrics(map_positive_weight=config.road_boundary_exist_pos_weight,
+                                         od_scale_calibration=config.od_scale_calibration,
+                                         report_map_geometry=config.road_boundary_bce_positive_max_distance is not None)
 
     def validation_step(self, batch, batch_idx):
         _, outputs = self._step(batch, "val")
@@ -95,7 +117,8 @@ class PerceptionTraining(pl.LightningModule):
         if self.trainer.sanity_checking:
             return
         self.collect_validation_counts = False
-        collections = (self.metrics.stats, self.metrics.calibration)
+        collections = (self.metrics.stats, self.metrics.calibration, self.metrics.od_scale_comparison,
+                       self.metrics.map_geometry_counts, self.metrics.map_ap_counts)
         ranks = self._gather_objects([{key: dict(value) for key, value in stats.items()} for stats in collections])
         if self.trainer.is_global_zero:
             for index, collection in enumerate(collections):
@@ -105,6 +128,13 @@ class PerceptionTraining(pl.LightningModule):
                         for name, value in stats.items():
                             collection[key][name] += value
             save_json(self.output / f"validation_epoch_{self.current_epoch:03}.json", self.metrics.report())
+            if self.agent.config.od_scale_calibration is not None:
+                save_json(self.output / f"od_scale_validation_epoch_{self.current_epoch:03}.json", dict(
+                    calibration=self.agent.config.od_scale_calibration,
+                    results=self.metrics.od_scale_report()))
+            if self.metrics.report_map_geometry:
+                save_json(self.output / f"map_geometry_epoch_{self.current_epoch:03}.json",
+                          self.metrics.map_geometry_report())
 
     def on_train_end(self):
         counts = self._gather_objects(self.counts)
@@ -158,6 +188,10 @@ def main(cfg):
     config = replace(SurroundPerceptionConfig(), **overrides)
     agent = SurroundPerceptionAgent(config, cfg.checkpoint)
     agent.initialize()
+    reference_dir = cfg.get("scale_reference_dir")
+    if cfg.mode == "train" and config.scale_anchor_weight and not reference_dir:
+        raise ValueError("Set scale_reference_dir to train with scale_anchor_weight")
+    anchor_weight = config.scale_anchor_weight if reference_dir else 0.
     log_root = root / "navsim_logs" / cfg.split
     if cfg.mode == "train":
         train_logs, val_logs = log_splits(log_root, cfg.train_logs, cfg.val_logs)
@@ -178,14 +212,22 @@ def main(cfg):
                                   readable_only=cfg.readable_only)
         print(f"{stage}: {len(dataset)} current frames, {dataset.skipped_missing} skipped for missing images")
         selected[stage] = [dict(log=frame["log_name"], token=frame["token"]) for frame in dataset.frames]
+        if anchor_weight:
+            dataset = ScaleReferenceDataset(dataset, Path(reference_dir) / stage, selected[stage])
         loaders[stage] = DataLoader(dataset, batch_size=cfg.batch_size, shuffle=stage == "train",
                                     num_workers=cfg.num_workers, pin_memory=True,
                                     persistent_workers=cfg.num_workers > 0)
     if int(os.environ.get("RANK", "0")) == 0:
         save_json(output / "frames.json", selected)
         save_json(output / "model_config.json", asdict(config))
-    trainer = pl.Trainer(default_root_dir=output, logger=CSVLogger(str(output), name="logs"), **cfg.trainer)
-    module = PerceptionTraining(agent, output)
+    trainer_args = dict(cfg.trainer)
+    if cfg.get("save_every_epoch", False):
+        checkpoint_callback = pl.callbacks.ModelCheckpoint(
+            dirpath=output / "checkpoints", filename="epoch{epoch:02d}-step{step}",
+            auto_insert_metric_name=False, save_top_k=-1, save_last=True, every_n_epochs=1)
+        trainer_args["callbacks"] = [*(trainer_args.get("callbacks") or []), checkpoint_callback]
+    trainer = pl.Trainer(default_root_dir=output, logger=CSVLogger(str(output), name="logs"), **trainer_args)
+    module = PerceptionTraining(agent, output, scale_anchor_weight=anchor_weight)
     if cfg.mode == "train":
         trainer.fit(module, loaders["train"], loaders["val"], ckpt_path=cfg.resume_checkpoint)
     else:

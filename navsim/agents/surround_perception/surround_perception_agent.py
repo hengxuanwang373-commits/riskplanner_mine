@@ -6,6 +6,7 @@ from navsim.agents.abstract_agent import AbstractAgent
 from navsim.common.dataclasses import SensorConfig
 
 from .losses import perception_losses
+from .od_scale_calibration import calibrate_od_scale
 from .surround_perception_features import SurroundFeatureBuilder
 from .surround_perception_model import SurroundPerceptionModel
 from .surround_perception_targets import SurroundTargetBuilder
@@ -44,8 +45,13 @@ class SurroundPerceptionAgent(AbstractAgent):
                 state = {key: value for key, value in state.items() if not key.startswith(prefix)}
         self.model.load_state_dict(state, strict=True)
 
-    def forward(self, features):
-        return self.model(features)
+    def forward(self, features, *, calibrate_od=True, scale_anchor_head_only=False):
+        outputs = self.model(features, scale_anchor_head_only=scale_anchor_head_only)
+        calibration = self.config.od_scale_calibration
+        if calibrate_od and not self.training and calibration is not None and "od_center_scale" in outputs:
+            outputs["od_center_scale"] = calibrate_od_scale(
+                outputs["od_boxes"][..., :2], outputs["od_center_scale"], calibration)
+        return outputs
 
     def get_feature_builders(self):
         return [SurroundFeatureBuilder(self.config)]
@@ -53,9 +59,16 @@ class SurroundPerceptionAgent(AbstractAgent):
     def get_target_builders(self):
         return [SurroundTargetBuilder(self.config)]
 
-    def compute_loss(self, features, targets, predictions):
+    def compute_loss(self, features, targets, predictions, *, use_bce_gate=True, supervision_stats=None,
+                     compare_map_bce_gate=False, scale_anchor_weight=0.):
         return perception_losses(features, targets, predictions,
-                                 map_positive_weight=self.config.road_boundary_exist_pos_weight)
+                                 map_positive_weight=self.config.road_boundary_exist_pos_weight,
+                                 map_matching_cost=self.config.map_matching_cost,
+                                 map_centroid_weight=self.config.road_boundary_centroid_loss_weight,
+                                 map_bce_positive_max_distance=(
+                                     self.config.road_boundary_bce_positive_max_distance if use_bce_gate else None),
+                                 supervision_stats=supervision_stats, compare_map_bce_gate=compare_map_bce_gate,
+                                 scale_anchor_weight=scale_anchor_weight)
 
     def get_optimizers(self, total_steps=None):
         config = self.config

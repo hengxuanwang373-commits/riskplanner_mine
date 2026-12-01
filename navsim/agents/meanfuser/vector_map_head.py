@@ -78,7 +78,7 @@ class VectorMapHead(nn.Module):
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
 
-    def forward(self, bev_feature: torch.Tensor) -> Dict[str, torch.Tensor]:
+    def forward(self, bev_feature: torch.Tensor, *, scale_anchor_head_only=False) -> Dict[str, torch.Tensor]:
         batch_size = bev_feature.shape[0]
         memory = positioned_bev_tokens(bev_feature, self.input_proj, self.position_proj)
         # Each boundary/point pair has its own decoder token and attends to BEV.
@@ -90,11 +90,15 @@ class VectorMapHead(nn.Module):
         point_features = self.point_regression(points)
         location = self.location(point_features)
         scale = self.scale(point_features)
-        return {
+        outputs = {
             "road_boundary_exist_logits": self.exist(points.mean(dim=2)).squeeze(-1),
             "road_boundary_mu": self._origin + self._extent * location.float().sigmoid(),
             "road_boundary_scale": F.softplus(scale.float()) + self.min_scale,
         }
+        if scale_anchor_head_only:
+            anchor_scale = self.scale(point_features.detach()).float()
+            outputs["map_anchor_scale"] = F.softplus(anchor_scale) + self.min_scale
+        return outputs
 
 
 @torch.no_grad()

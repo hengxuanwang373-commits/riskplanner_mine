@@ -12,6 +12,7 @@ from navsim.agents.meanfuser.od_head import match_od_boxes
 
 from .camera_geometry import visible, xy_at_height
 from .losses import laplace_nll, match_boundaries
+from .od_scale_calibration import calibrate_od_scale
 
 
 SECTORS = ("front", "left", "rear", "right")
@@ -35,13 +36,19 @@ def assignments(cost, radius):
 
 
 class PerceptionMetrics:
-    def __init__(self, confidence=.5, od_distance=2., map_distance=2., map_positive_weight=4.):
+    def __init__(self, confidence=.5, od_distance=2., map_distance=2., map_positive_weight=4.,
+                 od_scale_calibration=None, report_map_geometry=False):
         self.confidence = confidence
         self.od_distance = od_distance
         self.map_distance = map_distance
         self.map_positive_weight = map_positive_weight
         self.stats = defaultdict(lambda: defaultdict(float))
         self.calibration = defaultdict(lambda: defaultdict(float))
+        self.od_scale_calibration = od_scale_calibration
+        self.od_scale_comparison = defaultdict(lambda: defaultdict(float))
+        self.report_map_geometry = report_map_geometry
+        self.map_geometry_counts = defaultdict(lambda: defaultdict(float))
+        self.map_ap_counts = defaultdict(lambda: defaultdict(float))
 
     def _record(self, task, region, predicted_centers, gt_centers, qi, ti, mu, scale, gt, mask):
         pred_sector, gt_sector = sectors(predicted_centers), sectors(gt_centers)
@@ -96,6 +103,76 @@ class PerceptionMetrics:
             stats["exist_loss"] += float(loss[use].sum())
             stats["exist_queries"] += int(use.sum())
 
+    def _record_od_scale_comparison(self, matching, centers, scale, gt):
+        adjusted = calibrate_od_scale(centers, scale, self.od_scale_calibration)
+        distance = gt.norm(dim=-1)
+        ranges = (("all", torch.ones_like(distance, dtype=torch.bool)), ("0-5m", distance < 5.),
+                  ("5-10m", (distance >= 5.) & (distance < 10.)), ("10m+", distance >= 10.))
+        for choice, scales in (("raw", scale), ("calibrated", adjusted)):
+            error = (centers - gt).abs()
+            nll = laplace_nll(centers, scales, gt)
+            marginal = error <= scales * math.log(10.)
+            joint = (error <= scales * -math.log1p(-math.sqrt(.9))).all(dim=-1)
+            for label, mask in ranges:
+                stats = self.od_scale_comparison[f"{matching}/{label}/{choice}"]
+                stats["points"] += int(mask.sum())
+                stats["nll"] += float(nll[mask].sum())
+                stats["scale"] += float(scales[mask].sum())
+                stats["covered_marginal"] += int(marginal[mask].sum())
+                stats["covered_joint"] += int(joint[mask].sum())
+
+    def od_scale_report(self):
+        rows = {}
+        for label, stats in self.od_scale_comparison.items():
+            n = int(stats["points"])
+            mean_scale = stats["scale"] / (2 * n) if n else None
+            rows[label] = dict(
+                matched_centers=n, nll=stats["nll"] / (2 * n) if n else None,
+                marginal_coverage_90=stats["covered_marginal"] / (2 * n) if n else None,
+                joint_rectangular_coverage_90=stats["covered_joint"] / n if n else None,
+                mean_axis_interval_width_90=2 * math.log(10.) * mean_scale if n else None)
+        return rows
+
+    def _record_map_geometry(self, distances, scores, gt_centers, detected_targets):
+        _, all_query_targets = assignments(distances, self.map_distance)
+        near = gt_centers.norm(dim=-1) < 5.
+        for region, subset in (("all", torch.ones_like(near)), ("0-5m", near)):
+            counts = self.map_geometry_counts[region]
+            counts["gt"] += int(subset.sum())
+            counts["detected"] += int(subset[detected_targets].sum())
+            counts["all_query_matches"] += int(subset[all_query_targets].sum())
+
+        # AP uses score-ordered greedy one-to-one matches within each frame.
+        distance, score = distances.numpy(), scores.numpy()
+        used = np.zeros(distance.shape[1], dtype=bool)
+        for i in np.argsort(-score, kind="stable"):
+            matched = False
+            if len(used):
+                row = np.where(used, np.inf, distance[i])
+                target = row.argmin()
+                matched = row[target] <= self.map_distance
+                if matched:
+                    used[target] = True
+            bucket = self.map_ap_counts[float(score[i])]
+            bucket["predictions"] += 1
+            bucket["matches"] += int(matched)
+
+    def map_geometry_report(self):
+        report = {}
+        for zone, counts in self.map_geometry_counts.items():
+            n = int(counts["gt"])
+            report[zone] = {name: int(value) for name, value in counts.items()}
+            report[zone]["recall"] = counts["detected"] / n if n else None
+            report[zone]["all_query_recall_ceiling"] = counts["all_query_matches"] / n if n else None
+        n = self.map_geometry_counts["all"]["gt"]
+        if n and self.map_ap_counts:
+            scores = sorted(self.map_ap_counts, reverse=True)
+            predictions = np.cumsum([self.map_ap_counts[score]["predictions"] for score in scores])
+            matches = np.cumsum([self.map_ap_counts[score]["matches"] for score in scores])
+            precision = np.maximum.accumulate((matches / predictions)[::-1])[::-1]
+            report["all"]["ap"] = float(np.sum(np.diff(np.r_[0, matches / n]) * precision))
+        return report
+
     @torch.no_grad()
     def update(self, features, targets, outputs):
         predictions = {key: value.detach().float().cpu() for key, value in outputs.items()
@@ -110,6 +187,8 @@ class PerceptionMetrics:
                 mu, logits = boxes[..., :2], predictions["od_exist_logits"]
                 gt_keep = targets["agent_visible_mask"] if observable else targets["agent_labels"]
                 coverage = visible(xy_at_height(mu, .5), features) if observable else torch.ones_like(logits).bool()
+                scale_comparison = defaultdict(list)
+                compare_scales = observable and self.od_scale_calibration is not None
                 for i in range(len(mu)):
                     gt_boxes = targets["agent_states"][i, gt_keep[i]]
                     query, target = match_od_boxes(logits[i], boxes[i], gt_boxes)
@@ -119,15 +198,20 @@ class PerceptionMetrics:
                         ignored = targets["agent_states"][i, unseen, :2]
                         supervised = supervised & (torch.cdist(mu[i], ignored) > 2.).all(dim=1)
                     gt = gt_boxes[:, :2]
-                    self._record_uncertainty(self.calibration, "od", region, mu[i, query],
-                                             predictions["od_center_scale"][i, query], gt[target],
+                    raw_scale = predictions["od_center_scale"][i]
+                    self._record_uncertainty(self.calibration, "od", region, mu[i, query], raw_scale[query], gt[target],
                                              torch.ones(len(query), dtype=torch.bool))
                     self._record_existence("od", region, logits[i], mu[i], gt, query, target, supervised, 4.)
                     keep = (logits[i].sigmoid() >= self.confidence) & coverage[i]
-                    points, scales = mu[i, keep], predictions["od_center_scale"][i, keep]
+                    points, scales = mu[i, keep], raw_scale[keep]
                     qi, ti = assignments(torch.cdist(points, gt), self.od_distance)
                     self._record("od", region, points, gt, qi, ti, points[qi], scales[qi], gt[ti],
                                  torch.ones(len(qi), dtype=torch.bool))
+                    if compare_scales:
+                        scale_comparison["observable_ungated"].append((mu[i, query], raw_scale[query], gt[target]))
+                        scale_comparison["observable_detected"].append((points[qi], scales[qi], gt[ti]))
+                for matching, chunks in scale_comparison.items():
+                    self._record_od_scale_comparison(matching, *map(torch.cat, zip(*chunks)))
             if "road_boundary_mu" in predictions:
                 mu, logits = predictions["road_boundary_mu"], predictions["road_boundary_exist_logits"]
                 mask = targets["road_boundary_point_visible_mask"] if observable else (
@@ -149,12 +233,21 @@ class PerceptionMetrics:
                     supervised = coverage[i].any(-1)
                     self._record_existence("map", region, logits[i], predicted_centers[i], gt_centers,
                                            query, target, supervised, self.map_positive_weight)
-                    keep = (logits[i].sigmoid() >= self.confidence) & supervised
+                    score = logits[i].sigmoid()
+                    keep = (score >= self.confidence) & supervised
                     points, scales = mu[i, keep], predictions["road_boundary_scale"][i, keep]
-                    forward = ((points[:, None] - gt).norm(dim=-1) * point_mask).sum(-1) / point_mask.sum(-1)
-                    backward = ((points[:, None] - gt.flip(1)).norm(dim=-1) *
+                    full_geometry = self.report_map_geometry and not observable
+                    candidates = mu[i] if full_geometry else points
+                    forward = ((candidates[:, None] - gt).norm(dim=-1) * point_mask).sum(-1) / point_mask.sum(-1)
+                    backward = ((candidates[:, None] - gt.flip(1)).norm(dim=-1) *
                                 point_mask.flip(1)).sum(-1) / point_mask.sum(-1)
-                    qi, ti = assignments(torch.minimum(forward, backward), self.map_distance)
+                    distance = torch.minimum(forward, backward)
+                    if full_geometry:
+                        qi, ti = assignments(distance[keep], self.map_distance)
+                        self._record_map_geometry(distance, score, gt_centers, ti)
+                        backward, forward = backward[keep], forward[keep]
+                    else:
+                        qi, ti = assignments(distance, self.map_distance)
                     reverse = backward[qi, ti] < forward[qi, ti]
                     matched = torch.where(reverse[:, None, None], gt[ti].flip(1), gt[ti])
                     matched_mask = torch.where(reverse[:, None], point_mask[ti].flip(1), point_mask[ti])

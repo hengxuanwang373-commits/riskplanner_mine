@@ -1,10 +1,12 @@
 """Current-frame NAVSIM data for the standalone perception branch."""
 
 from functools import lru_cache
+import json
 from pathlib import Path
 import pickle
 
 import numpy as np
+import torch
 from torch.utils.data import Dataset
 
 from navsim.common.dataclasses import Cameras, Scene
@@ -67,3 +69,32 @@ class SurroundDataset(Dataset):
         if self.cache is not None:
             self.cache[index] = sample
         return sample
+
+
+class ScaleReferenceDataset(Dataset):
+    """Attach frozen scales by GT slot and canonical point order."""
+
+    def __init__(self, dataset, directory, frames):
+        self.dataset = dataset
+        directory = Path(directory)
+        expected_frames = json.loads((directory / "frames.json").read_text())
+        if frames != expected_frames:
+            raise ValueError(f"Scale reference frame order differs in {directory}")
+        self.reference = {key: np.load(directory / f"{key}.npy", mmap_mode="r") for key in (
+            "agent_states", "agent_visible_mask", "road_boundary_points",
+            "road_boundary_point_visible_mask", "od_reference_scale", "map_reference_scale")}
+        if any(len(value) != len(dataset) for value in self.reference.values()):
+            raise ValueError(f"Scale reference length differs in {directory}")
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, index):
+        features, targets = self.dataset[index]
+        for key in ("agent_states", "agent_visible_mask", "road_boundary_points",
+                    "road_boundary_point_visible_mask"):
+            if not np.array_equal(targets[key].numpy(), self.reference[key][index]):
+                raise ValueError(f"Scale reference GT does not match {key} at frame {index}")
+        scales = {key: torch.from_numpy(self.reference[key][index].copy())
+                  for key in ("od_reference_scale", "map_reference_scale")}
+        return features, {**targets, **scales}

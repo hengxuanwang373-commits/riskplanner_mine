@@ -14,10 +14,11 @@ class SurroundPerceptionModel(nn.Module):
         self.map_head = VectorMapHead(config) if config.task != "od" else None
         self.shape_report = {}
 
-    def forward(self, features):
+    def forward(self, features, *, scale_anchor_head_only=False):
         bev_feature = self.backbone(features)
-        od = self.od_head(bev_feature) if self.od_head is not None else {}
-        boundaries = self.map_head(bev_feature) if self.map_head is not None else {}
+        od = self.od_head(bev_feature, scale_anchor_head_only=scale_anchor_head_only) if self.od_head is not None else {}
+        boundaries = (self.map_head(bev_feature, scale_anchor_head_only=scale_anchor_head_only)
+                      if self.map_head is not None else {})
         self.shape_report = dict(self.backbone.shape_report,
                                  od_outputs={key: list(value.shape) for key, value in od.items()},
                                  map_outputs={key: list(value.shape) for key, value in boundaries.items()})
