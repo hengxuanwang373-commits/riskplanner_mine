@@ -9,6 +9,7 @@ split: mini
 mode: train
 output_dir: test/surround_perception/${now:%Y%m%d_%H%M%S}
 checkpoint: null
+warm_start_checkpoint: null
 resume_checkpoint: null
 seed: 123
 train_logs: null
@@ -18,17 +19,20 @@ val_limit: null
 frame_stride: 1
 readable_only: false
 cache_in_memory: false
-batch_size: 2
+batch_size: 16
 num_workers: 4
 model: {}
+warm_start_model: {}
 trainer:
   accelerator: gpu
-  devices: 1
+  devices: 4
+  strategy: ddp
   precision: bf16-mixed
-  max_epochs: 20
+  max_epochs: 30
   check_val_every_n_epoch: 1
   enable_progress_bar: true
   accumulate_grad_batches: 1
-  gradient_clip_val: 5.0
+  gradient_clip_val: 1.0
+  gradient_clip_algorithm: norm
   num_sanity_val_steps: 0
   log_every_n_steps: 10

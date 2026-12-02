@@ -42,7 +42,7 @@ def config_for_od(laplace, view_only):
     config.use_od = config.train_od_only = True
     config.use_road_boundary = config.train_road_boundary_only = config.train_perception_only = False
     config.image_pretrained = False
-    config.use_od_keypoint_laplace = laplace
+    config.use_od_center_laplace = laplace
     config.od_train_camera_fov_only = view_only
     return config
 
@@ -128,7 +128,7 @@ def train_batch(agent, optimizer, batch_bev, index, rows, device):
     predictions = agent.meanfuser_model._od_head(features)
     loss = agent.compute_loss({}, targets, predictions)["loss"]
     loss.backward()
-    torch.nn.utils.clip_grad_norm_(agent.meanfuser_model._od_head.parameters(), 50)
+    torch.nn.utils.clip_grad_norm_(agent.meanfuser_model._od_head.parameters(), 1.0)
     optimizer.step()
     return loss.detach()
 
@@ -154,7 +154,8 @@ def overfit(agent, train, args):
     model = agent.meanfuser_model
     bev = np.concatenate([camera_to_bev(model, images, args.device).cpu().numpy()
                           for images in camera_loader(subset["features"], args)])
-    optimizer = agent.get_optimizers()
+    optimization = agent.get_optimizers()
+    optimizer, scheduler = optimization["optimizer"], optimization["lr_scheduler"]["optimizer"]
     snapshots = []
     local_rows = np.arange(len(rows))
     for step in range(args.overfit_steps + 1):
@@ -225,7 +226,8 @@ def save_checkpoint(path, agent, optimizer, epoch, steps, metrics):
 
 def normal_train(train, val, val_bev, args):
     torch.manual_seed(0)
-    agent = MeanfuserAgent(config_for_od(False, True), lr=args.lr, checkpoint_path=str(args.baseline)).to(args.device)
+    agent = MeanfuserAgent(config_for_od(False, True), lr=args.lr, max_epochs=args.epochs,
+                          checkpoint_path=str(args.baseline)).to(args.device)
     model = agent.meanfuser_model
     agent.train()
     if model._backbone.training or any(p.requires_grad for p in model._backbone.parameters()):
@@ -247,6 +249,7 @@ def normal_train(train, val, val_bev, args):
             if steps % 250 == 0:
                 print(f"Epoch {epoch}: step {steps}, recent loss {torch.stack(losses[-100:]).mean().item():.4f}",
                       flush=True)
+        scheduler.step()
         agent.eval()
         metrics, _, _ = evaluate(model, val, val_bev, args)
         at_one = metrics["in_view"]["0.5"]["1.0"]["all"]
@@ -281,7 +284,7 @@ def main():
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch", type=int, default=24)
     parser.add_argument("--workers", type=int, default=10)
-    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--overfit-steps", type=int, default=1200)
     args = parser.parse_args()
     torch.manual_seed(0)

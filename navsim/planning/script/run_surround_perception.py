@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, replace
 import json
+import math
 import os
 from pathlib import Path
 from time import perf_counter
@@ -14,9 +15,13 @@ from pytorch_lightning.loggers import CSVLogger
 import torch
 from torch.utils.data import DataLoader
 
+from navsim.agents.meanfuser.perception_training import nll_warmup_multiplier
 from navsim.agents.surround_perception.dataset import ScaleReferenceDataset, SurroundDataset
 from navsim.agents.surround_perception.metrics import PerceptionMetrics
-from navsim.agents.surround_perception.surround_perception_agent import SurroundPerceptionAgent
+from navsim.agents.surround_perception.surround_perception_agent import (
+    SurroundPerceptionAgent,
+    read_perception_checkpoint,
+)
 from navsim.agents.surround_perception.surround_perception_config import SurroundPerceptionConfig
 
 
@@ -36,22 +41,32 @@ class PerceptionTraining(pl.LightningModule):
         self.collect_validation_counts = True
 
     def configure_optimizers(self):
-        return self.agent.get_optimizers(self.trainer.estimated_stepping_batches)
+        total_steps = self.trainer.estimated_stepping_batches
+        steps_per_epoch = math.ceil(self.trainer.num_training_batches / self.trainer.accumulate_grad_batches)
+        return self.agent.get_optimizers(total_steps, steps_per_epoch)
 
-    def _step(self, batch, stage):
+    def _step(self, batch, stage, batch_idx):
         features, targets = batch
         anchor_weight = self.scale_anchor_weight
-        outputs = self.agent(features, calibrate_od=False,
-                             scale_anchor_head_only=bool(anchor_weight and stage == "train"))
+        outputs = self.agent(features, calibrate_od=False, predict_bev_semantic=True)
         supervision = {}
         losses = self.agent.compute_loss(features, targets, outputs,
                                          supervision_stats=supervision, compare_map_bce_gate=stage == "val",
                                          scale_anchor_weight=anchor_weight)
-        loss = sum(value for key, value in losses.items() if not key.endswith("_mae"))
+        config = self.agent.config
+        progress = self.current_epoch
+        if stage == "train":
+            progress += batch_idx / self.trainer.num_training_batches
+        multiplier = nll_warmup_multiplier(config.nll_warmup and stage == "train", progress)
+        supervision["nll_multiplier"] = multiplier
+        weights = {"od_center_nll": multiplier * config.od_center_nll_weight,
+                   "map_point_nll": multiplier * config.road_boundary_nll_loss_weight,
+                   "bev_semantic_loss": config.bev_semantic_weight}
+        objective = {key: value * weights.get(key, 1.) for key, value in losses.items()}
+        loss = sum(objective.values())
         legacy_map_bce = supervision.pop("map_exist_loss_legacy", None)
         if anchor_weight:
-            common_loss = sum(value for key, value in losses.items()
-                              if not key.endswith(("_mae", "_scale_anchor_loss")))
+            common_loss = sum(value for key, value in objective.items() if not key.endswith("_scale_anchor_loss"))
             supervision["loss_common"] = common_loss
             if legacy_map_bce is not None:
                 supervision["map_exist_loss_legacy"] = legacy_map_bce
@@ -60,7 +75,7 @@ class PerceptionTraining(pl.LightningModule):
             supervision["loss_train_objective"] = loss
             supervision["map_exist_loss_gated"] = losses["map_exist_loss"]
             losses["map_exist_loss"] = legacy_map_bce
-            loss = sum(value for key, value in losses.items() if not key.endswith("_mae"))
+            loss = loss + legacy_map_bce - objective["map_exist_loss"]
         self.log_dict({f"{stage}/{key}": value for key, value in {**losses, **supervision, "loss": loss}.items()},
                       on_step=stage == "train", on_epoch=True, sync_dist=True,
                       batch_size=len(features["images"]))
@@ -74,7 +89,7 @@ class PerceptionTraining(pl.LightningModule):
         self.step_start = perf_counter()
 
     def training_step(self, batch, batch_idx):
-        loss, _ = self._step(batch, "train")
+        loss, _ = self._step(batch, "train", batch_idx)
         if batch_idx == 0 and self.current_epoch == 0 and self.trainer.is_global_zero:
             report = self.agent.model.shape_report
             print(json.dumps(report, indent=2))
@@ -97,14 +112,23 @@ class PerceptionTraining(pl.LightningModule):
         self.elapsed.append(perf_counter() - self.step_start)
 
     def on_validation_epoch_start(self):
+        self.bev_overlap = torch.zeros(2, 2, dtype=torch.long, device=self.device)
         config = self.agent.config
         self.metrics = PerceptionMetrics(map_positive_weight=config.road_boundary_exist_pos_weight,
                                          od_scale_calibration=config.od_scale_calibration,
+                                         scale_bounds=(config.min_scale, config.max_scale),
                                          report_map_geometry=config.road_boundary_bce_positive_max_distance is not None)
 
     def validation_step(self, batch, batch_idx):
-        _, outputs = self._step(batch, "val")
+        _, outputs = self._step(batch, "val", batch_idx)
         self.metrics.update(*batch, outputs)
+        if "bev_semantic_logits" in outputs:
+            prediction = outputs["bev_semantic_logits"].argmax(dim=1)
+            target = batch[1]["bev_semantic_map"]
+            for index, label in enumerate((1, 5)):  # Road and vehicle
+                predicted, expected = prediction == label, target == label
+                self.bev_overlap[index, 0] += (predicted & expected).sum()
+                self.bev_overlap[index, 1] += (predicted | expected).sum()
 
     def _gather_objects(self, value):
         if torch.distributed.is_initialized():
@@ -117,6 +141,11 @@ class PerceptionTraining(pl.LightningModule):
         if self.trainer.sanity_checking:
             return
         self.collect_validation_counts = False
+        if self.agent.config.use_bev_semantic:
+            intersection, union = self.trainer.strategy.reduce(self.bev_overlap, reduce_op="sum").unbind(dim=1)
+            iou = intersection / union.clamp_min(1)
+            self.log_dict({"val/bev_road_iou": iou[0], "val/bev_vehicle_iou": iou[1],
+                           "val/bev_foreground_miou": iou.sum() / (union > 0).sum().clamp_min(1)})
         collections = (self.metrics.stats, self.metrics.calibration, self.metrics.od_scale_comparison,
                        self.metrics.map_geometry_counts, self.metrics.map_ap_counts)
         ranks = self._gather_objects([{key: dict(value) for key, value in stats.items()} for stats in collections])
@@ -135,6 +164,9 @@ class PerceptionTraining(pl.LightningModule):
             if self.metrics.report_map_geometry:
                 save_json(self.output / f"map_geometry_epoch_{self.current_epoch:03}.json",
                           self.metrics.map_geometry_report())
+
+    def on_save_checkpoint(self, checkpoint):
+        checkpoint["config"] = asdict(self.agent.config)
 
     def on_train_end(self):
         counts = self._gather_objects(self.counts)
@@ -182,11 +214,17 @@ def main(cfg):
     output = Path(cfg.output_dir)
     output.mkdir(parents=True, exist_ok=True)
     overrides = OmegaConf.to_container(cfg.model, resolve=True)
+    if cfg.mode == "train" and not cfg.checkpoint and cfg.warm_start_checkpoint:
+        overrides = {**OmegaConf.to_container(cfg.warm_start_model, resolve=True), **overrides}
     if cfg.mode == "validate" and cfg.checkpoint:
-        saved = torch.load(cfg.checkpoint, map_location="cpu", weights_only=True)["config"]
-        overrides = {**saved, **overrides}
+        state, saved = read_perception_checkpoint(cfg.checkpoint)
+        del state
+        legacy = {"od_center_min_scale", "road_boundary_min_scale", "warmup_steps", "train_image_from"}
+        overrides = {**{key: value for key, value in (saved or {}).items() if key not in legacy}, **overrides}
     config = replace(SurroundPerceptionConfig(), **overrides)
-    agent = SurroundPerceptionAgent(config, cfg.checkpoint)
+    checkpoint = cfg.checkpoint or (cfg.warm_start_checkpoint if cfg.mode == "train" else None)
+    agent = SurroundPerceptionAgent(config, checkpoint if not cfg.resume_checkpoint else None,
+                                    initialize_image=not cfg.resume_checkpoint)
     agent.initialize()
     reference_dir = cfg.get("scale_reference_dir")
     if cfg.mode == "train" and config.scale_anchor_weight and not reference_dir:
@@ -203,7 +241,7 @@ def main(cfg):
             val_logs = [log_root / f"{name}.pkl" for name in cfg.val_logs]
         splits = {"val": (val_logs, cfg.val_limit)}
     else:
-        raise ValueError("Use mode=train, or mode=validate with a standalone checkpoint")
+        raise ValueError("Use mode=train, or mode=validate with a perception checkpoint")
 
     selected, loaders = {}, {}
     for stage, (paths, limit) in splits.items():

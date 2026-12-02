@@ -18,6 +18,7 @@ from matplotlib.collections import PatchCollection
 from matplotlib.lines import Line2D
 from matplotlib.patches import Ellipse, Patch
 
+from navsim.agents.meanfuser.eval_config import load_meanfuser_config
 from navsim.agents.meanfuser.meanfuser_features import MFFeatureBuilder, MFTargetBuilder
 from navsim.agents.meanfuser.meanfuser_model import MeanfuserModel
 from navsim.agents.meanfuser.od_head import box_keypoints, match_od_boxes
@@ -72,7 +73,7 @@ def plot_bev(ax, title, bounds, boundaries, vehicles, *, gt=None):
     map_mu, map_scale = boundaries
     od_mu, od_scale = vehicles
     add_uncertainty(ax, map_mu, map_scale, MAP_COLOR)
-    add_uncertainty(ax, od_mu, od_scale, OD_COLOR)
+    add_uncertainty(ax, od_mu[:, 0], od_scale, OD_COLOR)
     if gt is not None:
         add_boundaries(ax, gt[0], GT_COLOR, linestyle="--")
         add_vehicle_boxes(ax, gt[1], GT_COLOR, linestyle="--")
@@ -131,17 +132,17 @@ def select_predictions(outputs, threshold):
     road_keep = outputs["road_boundary_exist_logits"][0].sigmoid() >= threshold
     od_keep = outputs["od_exist_logits"][0].sigmoid() >= threshold
     road = tuple(outputs[f"road_boundary_{key}"][0, road_keep].cpu() for key in ("mu", "scale"))
-    vehicles = tuple(outputs[f"od_keypoint_{key}"][0, od_keep].cpu() for key in ("mu", "scale"))
+    vehicles = (box_keypoints(outputs["od_boxes"][0, od_keep].cpu()),
+                outputs["od_center_scale"][0, od_keep].cpu())
     return road, vehicles, od_keep
 
 
 @torch.inference_mode()
 def evaluate(args, root):
-    config_yaml = OmegaConf.load(args.agent_config)
-    config = instantiate(config_yaml.get("agent", config_yaml).config)
+    config = load_meanfuser_config(args.agent_config)
     config.image_pretrained = False
     config.train_road_boundary_only = config.train_od_only = False
-    config.train_perception_only = config.use_road_boundary = config.use_od = config.use_od_keypoint_laplace = True
+    config.train_perception_only = config.use_road_boundary = config.use_od = config.use_od_center_laplace = True
     model = MeanfuserModel(config)
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     prefix = "agent.meanfuser_model."
@@ -164,7 +165,11 @@ def evaluate(args, root):
     targets_builder = MFTargetBuilder(config)
     args.out.mkdir(parents=True, exist_ok=True)
     report = {"checkpoint": str(args.checkpoint), "epoch": epoch, "global_step": step, "split": "navtest",
-              "threshold": args.threshold, "bev_bounds_m": config.bev_bounds, "scenes": {}}
+              "threshold": args.threshold, "bev_bounds_m": config.bev_bounds,
+              "scale_reinitialized_from_legacy": {
+                  "od": model._od_head.center_scale.reinitialized_from_legacy,
+                  "map": model._vector_map_head.scale.reinitialized_from_legacy,
+              }, "scenes": {}}
     for log, token in args.scene:
         scene = loader.get_scene_from_token(token)
         if scene.scene_metadata.log_name != log:

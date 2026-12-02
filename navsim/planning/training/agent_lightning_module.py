@@ -38,6 +38,9 @@ class AgentLightningModule(pl.LightningModule):
         :param batch_idx: index of batch (ignored)
         :return: scalar loss
         """
+        set_training_progress = getattr(self.agent, "set_training_progress", None)
+        if set_training_progress is not None:
+            set_training_progress(self.current_epoch + batch_idx / self.trainer.num_training_batches)
         loss_dict = self._step(batch, "train")
         for k, v in loss_dict.items():
             if v is not None:

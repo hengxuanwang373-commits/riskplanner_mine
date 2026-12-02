@@ -36,8 +36,8 @@ def assignments(cost, radius):
 
 
 class PerceptionMetrics:
-    def __init__(self, confidence=.5, od_distance=2., map_distance=2., map_positive_weight=4.,
-                 od_scale_calibration=None, report_map_geometry=False):
+    def __init__(self, confidence=.5, od_distance=2., map_distance=2., map_positive_weight=2.,
+                 od_scale_calibration=None, report_map_geometry=False, scale_bounds=(0.3, 10.0)):
         self.confidence = confidence
         self.od_distance = od_distance
         self.map_distance = map_distance
@@ -45,6 +45,7 @@ class PerceptionMetrics:
         self.stats = defaultdict(lambda: defaultdict(float))
         self.calibration = defaultdict(lambda: defaultdict(float))
         self.od_scale_calibration = od_scale_calibration
+        self.scale_bounds = scale_bounds
         self.od_scale_comparison = defaultdict(lambda: defaultdict(float))
         self.report_map_geometry = report_map_geometry
         self.map_geometry_counts = defaultdict(lambda: defaultdict(float))
@@ -104,7 +105,7 @@ class PerceptionMetrics:
             stats["exist_queries"] += int(use.sum())
 
     def _record_od_scale_comparison(self, matching, centers, scale, gt):
-        adjusted = calibrate_od_scale(centers, scale, self.od_scale_calibration)
+        adjusted = calibrate_od_scale(centers, scale, self.od_scale_calibration, bounds=self.scale_bounds)
         distance = gt.norm(dim=-1)
         ranges = (("all", torch.ones_like(distance, dtype=torch.bool)), ("0-5m", distance < 5.),
                   ("5-10m", (distance >= 5.) & (distance < 10.)), ("10m+", distance >= 10.))

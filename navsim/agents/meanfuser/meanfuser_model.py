@@ -333,7 +333,7 @@ class MeanfuserModel(nn.Module):
         encoder_output['context_query'] = context_query.clone()
         return encoder_output
 
-    def get_meanfuser_loss(self, predictions, targets):
+    def get_meanfuser_loss(self, predictions, targets, *, nll_multiplier=1.0):
         results = {}
         od_total = 0
         if self._od_head is not None and not self._config.train_road_boundary_only:
@@ -343,27 +343,30 @@ class MeanfuserModel(nn.Module):
                 od_targets = {**targets, "agent_labels": valid}
             losses = od_losses(predictions, od_targets)
             results.update(losses)
-            if self._config.use_od_keypoint_laplace:
-                position_loss = (self._config.od_center_nll_weight * losses["od_center_nll"]
-                                 + self._config.od_corner_nll_weight * losses["od_corner_nll"])
-            else:
-                position_loss = self._config.od_center_loss_weight * losses["od_center_loss"]
             od_total = (
                 self._config.od_exist_loss_weight * losses["od_exist_loss"]
-                + position_loss
+                + self._config.od_center_loss_weight * losses["od_center_l1"]
                 + self._config.od_size_loss_weight * losses["od_size_loss"]
                 + self._config.od_heading_loss_weight * losses["od_heading_loss"]
             )
+            if self._config.use_od_center_laplace:
+                od_total = od_total + nll_multiplier * self._config.od_center_nll_weight * losses["od_center_nll"]
         if self._config.train_od_only:
             return {**results, "loss": od_total}
 
+        map_total = 0
         if self._vector_map_head is not None:
-            exist, nll = road_boundary_losses(predictions, targets, self._config.road_boundary_exist_pos_weight)
+            exist, l1, nll = road_boundary_losses(predictions, targets, self._config.road_boundary_exist_pos_weight)
             results["road_boundary_exist_loss"] = self._config.road_boundary_exist_loss_weight * exist
-            results["road_boundary_nll_loss"] = self._config.road_boundary_nll_loss_weight * nll
-        if self._config.train_road_boundary_only or self._config.train_perception_only:
-            results["loss"] = results["road_boundary_exist_loss"] + results["road_boundary_nll_loss"] + od_total
-            return results
+            results["road_boundary_l1_loss"] = l1
+            results["road_boundary_nll_loss"] = nll
+            map_total = (
+                results["road_boundary_exist_loss"]
+                + self._config.road_boundary_l1_loss_weight * l1
+                + nll_multiplier * self._config.road_boundary_nll_loss_weight * nll
+            )
+        if self._config.train_auxiliary_only:
+            return {**results, "loss": map_total + od_total}
 
         encoder_output = predictions.pop('encoder_output')
         meanflow_loss = self._meanflow_head(encoder_output, targets['trajectory'])
@@ -373,10 +376,7 @@ class MeanfuserModel(nn.Module):
         loss = self._config.meanflow_loss_weight * meanflow_loss \
                + self._config.arm_loss_weight * arm_loss \
                + self._config.bev_semantic_loss_weight * bev_semantic_loss
-        if self._vector_map_head is not None:
-            loss = loss + results["road_boundary_exist_loss"] + results["road_boundary_nll_loss"]
-        if self._od_head is not None:
-            loss = loss + od_total
+        loss = loss + map_total + od_total
         
         results.update({
             "loss": loss,

@@ -122,6 +122,8 @@ class MFFeatureBuilder(AbstractFeatureBuilder):
         return torch.tensor(features)
 
 class MFTargetBuilder(AbstractTargetBuilder):
+    _semantic_raster_shift = 0
+
     def __init__(self, config: MeanfuserConfig):
         self._config = config
 
@@ -178,7 +180,7 @@ class MFTargetBuilder(AbstractTargetBuilder):
             valid_mask[index] = True
         return points, valid_mask
 
-    def _road_boundary_polylines(self, map_api, ego_pose):
+    def _drivable_area(self, map_api, ego_pose):
         config = self._config
         bounds = config.road_boundary_bounds
         min_x, min_y, max_x, max_y = bounds
@@ -199,8 +201,12 @@ class MFTargetBuilder(AbstractTargetBuilder):
             for obj in objects[layer]:
                 polygon = obj.polygon
                 polygons.append(polygon if polygon.is_valid else polygon.buffer(0))
-        drivable = unary_union(polygons)
-        bev = box(*bounds)
+        return unary_union(polygons)
+
+    def _road_boundary_polylines(self, map_api, ego_pose, *, drivable=None):
+        if drivable is None:
+            drivable = self._drivable_area(map_api, ego_pose)
+        bev = box(*self._config.road_boundary_bounds)
         segments = []
         for polygon in self._geometry_parts(drivable, "Polygon"):
             for ring in (polygon.exterior, *polygon.interiors):
@@ -288,7 +294,7 @@ class MFTargetBuilder(AbstractTargetBuilder):
         return torch.tensor(agent_states), torch.tensor(agent_labels)
 
     def _compute_bev_semantic_map(
-            self, annotations: Annotations, map_api: AbstractMap, ego_pose: StateSE2
+            self, annotations: Annotations, map_api: AbstractMap, ego_pose: StateSE2, *, road_mask=None
     ) -> torch.Tensor:
         """
         Creates sematic map in BEV
@@ -300,7 +306,9 @@ class MFTargetBuilder(AbstractTargetBuilder):
 
         bev_semantic_map = np.zeros(self._config.bev_semantic_frame, dtype=np.int64)
         for label, (entity_type, layers) in self._config.bev_semantic_classes.items():
-            if entity_type == "polygon":
+            if label == 1 and road_mask is not None:
+                entity_mask = road_mask
+            elif entity_type == "polygon":
                 entity_mask = self._compute_map_polygon_mask(map_api, ego_pose, layers)
             elif entity_type == "linestring":
                 entity_mask = self._compute_map_linestring_mask(map_api, ego_pose, layers)
@@ -363,7 +371,7 @@ class MFTargetBuilder(AbstractTargetBuilder):
                 polygon: Polygon = self._geometry_local_coords(map_object.polygon, ego_pose)
                 exterior = np.array(polygon.exterior.coords).reshape((-1, 1, 2))
                 exterior = self._coords_to_pixel(exterior)
-                cv2.fillPoly(map_polygon_mask, [exterior], color=255)
+                cv2.fillPoly(map_polygon_mask, [exterior], color=255, shift=self._semantic_raster_shift)
         # OpenCV has origin on top-left corner
         map_polygon_mask = np.rot90(map_polygon_mask)[::-1]
         return map_polygon_mask > 0
@@ -389,7 +397,8 @@ class MFTargetBuilder(AbstractTargetBuilder):
                 )
                 points = np.array(linestring.coords).reshape((-1, 1, 2))
                 points = self._coords_to_pixel(points)
-                cv2.polylines(map_linestring_mask, [points], isClosed=False, color=255, thickness=2)
+                cv2.polylines(map_linestring_mask, [points], isClosed=False, color=255, thickness=2,
+                              shift=self._semantic_raster_shift)
         # OpenCV has origin on top-left corner
         map_linestring_mask = np.rot90(map_linestring_mask)[::-1]
         return map_linestring_mask > 0
@@ -413,7 +422,7 @@ class MFTargetBuilder(AbstractTargetBuilder):
                 agent_box = OrientedBox(StateSE2(x, y, heading), box_length, box_width, box_height)
                 exterior = np.array(agent_box.geometry.exterior.coords).reshape((-1, 1, 2))
                 exterior = self._coords_to_pixel(exterior)
-                cv2.fillPoly(box_polygon_mask, [exterior], color=255)
+                cv2.fillPoly(box_polygon_mask, [exterior], color=255, shift=self._semantic_raster_shift)
         # OpenCV has origin on top-left corner
         box_polygon_mask = np.rot90(box_polygon_mask)[::-1]
         return box_polygon_mask > 0

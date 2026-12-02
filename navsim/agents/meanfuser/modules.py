@@ -155,10 +155,11 @@ class SimpleDiffusionTransformer(nn.Module):
 
 
 class SemanticMapHead(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, *, output_size=None):
         super().__init__()
 
-        self._config = config
+        if output_size is None:
+            output_size = (config.lidar_resolution_height // 2, config.lidar_resolution_width)
         self._bev_semantic_head = nn.Sequential(
             nn.Conv2d(
                 config.bev_features_channels,
@@ -178,19 +179,17 @@ class SemanticMapHead(nn.Module):
                 bias=True,
             ),
             nn.Upsample(
-                size=(
-                    config.lidar_resolution_height // 2,
-                    config.lidar_resolution_width,
-                ),
+                size=output_size,
                 mode="bilinear",
                 align_corners=False,
             ),
         )
 
-    def forward(self, bev_feature, targets):
+    def forward(self, bev_feature, targets=None):
         bev_semantic_map = self._bev_semantic_head(bev_feature)
-        
-        # compute loss
+        if targets is None:
+            return bev_semantic_map
+
         bev_semantic_loss = F.cross_entropy(bev_semantic_map, targets["bev_semantic_map"].long())
 
         return bev_semantic_loss, bev_semantic_map

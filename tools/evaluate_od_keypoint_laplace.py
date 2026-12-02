@@ -1,4 +1,4 @@
-"""Evaluate five-point vehicle Laplace predictions on fixed NAVSIM cache frames."""
+"""Evaluate vehicle-center Laplace predictions on fixed NAVSIM cache frames."""
 
 import argparse
 import json
@@ -6,9 +6,7 @@ import math
 import os
 from pathlib import Path
 
-from hydra.utils import instantiate
 import matplotlib
-from omegaconf import OmegaConf
 import torch
 from torch.utils.data import default_collate
 
@@ -17,6 +15,7 @@ import matplotlib.pyplot as plt
 from matplotlib.collections import PatchCollection
 from matplotlib.patches import Ellipse, Patch
 
+from navsim.agents.meanfuser.eval_config import load_meanfuser_config
 from navsim.agents.meanfuser.meanfuser_model import MeanfuserModel
 from navsim.agents.meanfuser.od_head import box_keypoints, match_od_boxes
 from navsim.planning.training.dataset import load_feature_target_from_pickle
@@ -31,12 +30,12 @@ def summarize(mu, scale, target):
         "matched_points": mu.numel() // 2,
         "mean_distance_m": error.norm(dim=-1).mean().item(),
         "nll_per_coordinate": -torch.distributions.Laplace(mu, scale).log_prob(target).mean().item(),
-        "mean_width_90_xy_m": (2 * half_width).mean(dim=(0, 1)).tolist(),
-        "coverage_90_xy": (error <= half_width).float().mean(dim=(0, 1)).tolist(),
+        "mean_width_90_xy_m": (2 * half_width).mean(dim=0).tolist(),
+        "coverage_90_xy": (error <= half_width).float().mean(dim=0).tolist(),
     }
 
 
-def plot_frame(path, token, gt, mu, scale, bounds):
+def plot_frame(path, token, gt, boxes, scale, bounds):
     fig, ax = plt.subplots(figsize=(9, 8), constrained_layout=True)
     ellipse_color = "#2863a4"
     ellipse_alpha = 0.2
@@ -44,12 +43,15 @@ def plot_frame(path, token, gt, mu, scale, bounds):
     # In the plot, the horizontal axis is ego y and the vertical axis is ego x.
     ellipses = [
         Ellipse((y, x), width=2 * dy, height=2 * dx)
-        for (x, y), (dx, dy) in zip(mu.reshape(-1, 2).tolist(), half_widths.reshape(-1, 2).tolist())
+        for (x, y), (dx, dy) in zip(boxes[:, :2].tolist(), half_widths.tolist())
     ]
     if ellipses:
         ax.add_collection(PatchCollection(ellipses, facecolor=ellipse_color, edgecolor="none",
                                           alpha=ellipse_alpha))
-    for points, color, label in ((gt, "#15704b", "GT"), (mu, "#922e62", "GT-matched predictions")):
+    for points, color, label in (
+        (box_keypoints(gt), "#15704b", "GT"),
+        (box_keypoints(boxes), "#922e62", "GT-matched predictions"),
+    ):
         for index, box in enumerate(points):
             outline = box[[1, 2, 3, 4, 1]]
             ax.plot(outline[:, 1], outline[:, 0], color=color, label=label if index == 0 else None)
@@ -70,12 +72,11 @@ def plot_frame(path, token, gt, mu, scale, bounds):
 
 @torch.inference_mode()
 def evaluate(args):
-    agent_yaml = OmegaConf.load(args.agent_config)
-    config = instantiate(agent_yaml.get("agent", agent_yaml).config)
+    config = load_meanfuser_config(args.agent_config)
     config.image_pretrained = False
     config.use_road_boundary = config.train_road_boundary_only = False
     config.train_perception_only = False
-    config.use_od = config.train_od_only = config.use_od_keypoint_laplace = True
+    config.use_od = config.train_od_only = config.use_od_center_laplace = True
     model = MeanfuserModel(config)
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     prefix = "agent.meanfuser_model."
@@ -98,20 +99,19 @@ def evaluate(args):
         }
         targets = load_feature_target_from_pickle(frame / f"{args.target_cache_name}.gz")
         gt = targets["agent_states"][targets["agent_labels"].bool()].float()
-        output = model(features)
+        output = model._od_head(model._encode_bev(features)[0])
         query, matched = match_od_boxes(output["od_exist_logits"][0], output["od_boxes"][0], gt.to(args.device))
-        mu = output["od_keypoint_mu"][0, query].cpu()
-        scale = output["od_keypoint_scale"][0, query].cpu()
-        gt_points = box_keypoints(gt)
-        target = gt_points[matched.cpu()]
-        file_name = f"od_keypoint_laplace_ellipse_{token}.png"
-        plot_frame(args.out / file_name, token, gt_points, mu, scale, config.bev_bounds)
+        boxes = output["od_boxes"][0, query].cpu()
+        mu = boxes[:, :2]
+        scale = output["od_center_scale"][0, query].cpu()
+        target = gt[matched.cpu(), :2]
+        file_name = f"od_center_laplace_ellipse_{token}.png"
+        plot_frame(args.out / file_name, token, gt, boxes, scale, config.bev_bounds)
         scenes[token] = {
             "gt_vehicles": len(gt),
             "matched_vehicles": len(query),
-            "matched_rear_vehicles": int((target[:, 0, 0] < 0).sum()),
-            "center": summarize(mu[:, :1], scale[:, :1], target[:, :1]),
-            "corners": summarize(mu[:, 1:], scale[:, 1:], target[:, 1:]),
+            "matched_rear_vehicles": int((target[:, 0] < 0).sum()),
+            "center": summarize(mu, scale, target),
             "plot": file_name,
         }
         all_mu.append(mu)
@@ -124,10 +124,10 @@ def evaluate(args):
         "checkpoint_global_step": steps,
         "split": args.split,
         "selection": "Hungarian GT matches, no score threshold",
+        "scale_reinitialized_from_legacy": model._od_head.center_scale.reinitialized_from_legacy,
         "matched_vehicles": len(mu),
         "matched_rear_vehicles": sum(scene["matched_rear_vehicles"] for scene in scenes.values()),
-        "center": summarize(mu[:, :1], scale[:, :1], target[:, :1]),
-        "corners": summarize(mu[:, 1:], scale[:, 1:], target[:, 1:]),
+        "center": summarize(mu, scale, target),
         "scenes": scenes,
     }
     (args.out / "metrics.json").write_text(json.dumps(report, indent=2) + "\n")

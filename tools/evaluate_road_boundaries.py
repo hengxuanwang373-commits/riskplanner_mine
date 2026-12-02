@@ -17,6 +17,7 @@ from hydra.utils import instantiate
 from omegaconf import OmegaConf
 from torch.utils.data import default_collate
 
+from navsim.agents.meanfuser.eval_config import load_meanfuser_config
 from navsim.agents.meanfuser.meanfuser_features import MFFeatureBuilder, MFTargetBuilder
 from navsim.agents.meanfuser.meanfuser_model import MeanfuserModel
 from navsim.agents.meanfuser.vector_map_head import match_road_boundaries
@@ -111,9 +112,9 @@ def main():
     root = Path(__file__).resolve().parents[1]
     config_root = root / "navsim/planning/script/config/common"
     agent_yaml = args.agent_config or config_root / "agent/meanfuser_agent.yaml"
-    cfg = OmegaConf.load(agent_yaml)
-    config = instantiate(cfg.get("agent", cfg).config)
+    config = load_meanfuser_config(agent_yaml)
     config.use_road_boundary = True
+    config.use_od = config.train_od_only = config.train_perception_only = False
     if args.front_only:
         config.road_boundary_front_only = True
     config.train_road_boundary_only = False
@@ -131,13 +132,17 @@ def main():
         prefix = "agent.meanfuser_model."
         state = torch.load(checkpoint, map_location="cpu", weights_only=False)["state_dict"]
         model = MeanfuserModel(config)
-        model.load_state_dict({key[len(prefix):]: value for key, value in state.items() if key.startswith(prefix)})
+        model.load_state_dict({
+            key[len(prefix):]: value for key, value in state.items()
+            if key.startswith(prefix) and not key.startswith(f"{prefix}_od_head.")
+        })
         del state
         model.to(args.device).eval()
 
     data_split = "test" if args.split == "navtest" else "trainval"
-    loader = SceneLoader(dataset / "navsim_logs" / data_split, dataset / "sensor_blobs" / data_split,
-                         scene_filter, sensors)
+    loader = SceneLoader(data_path=dataset / "navsim_logs" / data_split,
+                         sensor_blobs_path=dataset / "sensor_blobs" / data_split,
+                         scene_filter=scene_filter, sensor_config=sensors)
     feature_builder, target_builder = MFFeatureBuilder(config), MFTargetBuilder(config)
     report = {
         "split": args.split,
@@ -145,6 +150,9 @@ def main():
         "threshold": args.threshold,
         "road_boundary_bounds_m": config.road_boundary_bounds,
         "coverage_axes": ["x", "y"],
+        "scale_reinitialized_from_legacy": (
+            model._vector_map_head.scale.reinitialized_from_legacy if model is not None else None
+        ),
         "scenes": {},
     }
     all_errors, all_scales = [], []
@@ -164,7 +172,7 @@ def main():
             batch = {key: [item.to(args.device) for item in value] if isinstance(value, list)
                      else value.to(args.device) for key, value in features.items()}
             with torch.inference_mode():
-                predictions = model(batch, None)
+                predictions = model._vector_map_head(model._encode_bev(batch)[0])
                 scores = predictions["road_boundary_exist_logits"][0].sigmoid()
                 keep = scores >= args.threshold
                 query_ids = keep.nonzero(as_tuple=True)[0].cpu().tolist()

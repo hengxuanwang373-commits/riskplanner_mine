@@ -1,4 +1,5 @@
 import numpy as np
+from shapely import contains_xy, prepare
 import torch
 
 from nuplan.common.actor_state.state_representation import StateSE2
@@ -10,17 +11,43 @@ from .camera_geometry import visible, xy_at_height
 from .surround_perception_features import SurroundFeatureBuilder
 
 
+class SurroundBEVTargets(MFTargetBuilder):
+    """Rasterize on the same ego x/y axes and full extent as the surround backbone."""
+
+    _semantic_raster_shift = 8
+
+    def __init__(self, config):
+        super().__init__(config)
+        xmin, ymin, xmax, ymax = config.bev_bounds
+        self._origin = np.array([xmin, ymin])
+        self._cell_size = (np.array([xmax, ymax]) - self._origin) / config.bev_semantic_frame
+        height, width = config.bev_semantic_frame
+        self._grid_x = xmin + (np.arange(height)[:, None] + .5) * self._cell_size[0]
+        self._grid_y = ymin + (np.arange(width)[None, :] + .5) * self._cell_size[1]
+
+    def _coords_to_pixel(self, coords):
+        # OpenCV uses x/y drawing coordinates on a [y,x] canvas. The result is transposed to [x,y].
+        centers = (coords - self._origin) / self._cell_size - .5
+        return np.rint(centers * (1 << self._semantic_raster_shift)).astype(np.int32)
+
+    def drivable_mask(self, drivable, ego_pose):
+        local = self._geometry_local_coords(drivable, ego_pose)
+        prepare(local)
+        return contains_xy(local, self._grid_x, self._grid_y)
+
+
 class SurroundTargetBuilder(AbstractTargetBuilder):
     def __init__(self, config):
         self.config = config
-        self.boundaries = MFTargetBuilder(config)
+        self.bev = SurroundBEVTargets(config)
         self.features = SurroundFeatureBuilder(config)
 
     def get_unique_name(self):
         config = self.config
+        semantic = f"_semantic_full_{config.bev_semantic_frame}" if config.use_bev_semantic else ""
         return (f"{self.features.get_unique_name()}_target_{config.bev_bounds}_"
                 f"{config.num_bounding_boxes}_{config.road_boundary_max_instances}_"
-                f"{config.road_boundary_num_points}_{config.road_boundary_query_margin}")
+                f"{config.road_boundary_num_points}_{config.road_boundary_query_margin}{semantic}")
 
     def compute_targets(self, scene, lidar_to_ego=None):
         frame = scene.frames[scene.scene_metadata.num_history_frames - 1]
@@ -39,7 +66,9 @@ class SurroundTargetBuilder(AbstractTargetBuilder):
         states = boxes[:, [Box.X, Box.Y, Box.HEADING, Box.LENGTH, Box.WIDTH]]
         od_visible = visible(boxes[None, :, :3], features)[0]
 
-        lines = self.boundaries._road_boundary_polylines(map_api, StateSE2(*ego_pose))
+        ego_pose = StateSE2(*ego_pose)
+        drivable = self.bev._drivable_area(map_api, ego_pose)
+        lines = self.bev._road_boundary_polylines(map_api, ego_pose, drivable=drivable)
         points = torch.tensor([
             [line.interpolate(distance).coords[0][:2]
              for distance in np.linspace(0., line.length, config.road_boundary_num_points)]
@@ -57,11 +86,16 @@ class SurroundTargetBuilder(AbstractTargetBuilder):
         else:
             od_valid = torch.ones(len(states), dtype=torch.bool)
             map_valid = torch.ones(len(points), dtype=torch.bool)
-        return {
+        targets = {
             "agent_states": states, "agent_labels": od_valid, "agent_visible_mask": od_visible,
             "road_boundary_points": points, "road_boundary_valid_mask": map_valid,
             "road_boundary_point_visible_mask": map_visible, "target_counts": counts,
         }
+        if config.use_bev_semantic:
+            targets["bev_semantic_map"] = self.bev._compute_bev_semantic_map(
+                annotations, map_api, ego_pose, road_mask=self.bev.drivable_mask(drivable, ego_pose)
+            ).to(torch.uint8)
+        return targets
 
     @staticmethod
     def _pad(values, visible_mask, capacity, name):

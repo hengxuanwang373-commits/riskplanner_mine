@@ -14,7 +14,7 @@ def convert_checkpoint(source, output, config):
         raise ValueError("Choose a new path for the perception checkpoint and report")
     if output.exists() or report_path.exists():
         raise FileExistsError(output)
-    model = SurroundPerceptionModel(config)
+    model = SurroundPerceptionModel(config, initialize_image=False)
     raw = torch.load(source, map_location="cpu", weights_only=True)
     state = raw.get("state_dict", raw.get("model_state_dict", raw.get("model", raw)))
     encoder = model.backbone.image_encoder.state_dict()

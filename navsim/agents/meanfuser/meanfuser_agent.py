@@ -13,12 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-import math
 from typing import Any, Union, Dict, List
 import torch
 from torch.optim import Optimizer
-from torch.optim.lr_scheduler import _LRScheduler, LRScheduler, OneCycleLR
+from torch.optim.lr_scheduler import LRScheduler
 import pytorch_lightning as pl
 from pytorch_lightning.callbacks import ModelCheckpoint
 
@@ -31,6 +29,11 @@ from navsim.planning.training.abstract_feature_target_builder import (
 )
 from navsim.agents.meanfuser.meanfuser_model import MeanfuserModel
 from navsim.agents.meanfuser.meanfuser_config import MeanfuserConfig
+from navsim.agents.meanfuser.perception_training import (
+    WarmupCosLR,
+    nll_warmup_multiplier,
+    perception_parameter_groups,
+)
 
 
 class MeanfuserAgent(AbstractAgent):
@@ -46,6 +49,9 @@ class MeanfuserAgent(AbstractAgent):
         self._config = config
         self._lr = lr
         self._checkpoint_path = checkpoint_path
+        self._epoch_progress = 0.0
+        if checkpoint_path and config.train_auxiliary_only:
+            config.image_pretrained = False
         self.meanfuser_model = MeanfuserModel(config)
         self.max_epochs = max_epochs
 
@@ -70,14 +76,21 @@ class MeanfuserAgent(AbstractAgent):
         config = self._config
         map_prefix = "meanfuser_model._vector_map_head."
         od_prefix = "meanfuser_model._od_head."
-        if config.train_od_only and not config.use_road_boundary:
-            # A road-boundary checkpoint can also supply the shared MeanFuser weights.
-            state_dict = {k: v for k, v in state_dict.items() if not k.startswith(map_prefix)}
+        if config.train_auxiliary_only:
+            # Ignore inactive heads when transferring shared MeanFuser weights.
+            for prefix, enabled in ((map_prefix, config.use_road_boundary), (od_prefix, config.use_od)):
+                if not enabled:
+                    state_dict = {k: v for k, v in state_dict.items() if not k.startswith(prefix)}
+        if not config.use_od_center_laplace:
+            state_dict = {k: v for k, v in state_dict.items() if not k.startswith(f"{od_prefix}center_scale.")}
         new_prefixes = []
         if config.train_road_boundary_only or config.train_perception_only:
             new_prefixes.append(map_prefix)
         if config.train_od_only or config.train_perception_only:
-            new_prefixes.extend((od_prefix, f"{od_prefix}keypoint_scale."))
+            new_prefixes.append(od_prefix)
+            if not any(k.startswith((f"{od_prefix}keypoint_scale.", f"{od_prefix}center_scale."))
+                       for k in state_dict):
+                new_prefixes.append(f"{od_prefix}center_scale.")
         # An entire new head or the entire new scale layer may be absent from a warm-start checkpoint.
         for prefix in new_prefixes:
             keys = {k for k in current if k.startswith(prefix)}
@@ -109,6 +122,9 @@ class MeanfuserAgent(AbstractAgent):
     def forward(self, features: Dict[str, torch.Tensor], targets: Dict[str, torch.Tensor]=None) -> Dict[str, torch.Tensor]:
         return self.meanfuser_model(features, targets)
 
+    def set_training_progress(self, epoch_progress: float) -> None:
+        self._epoch_progress = epoch_progress
+
     def compute_loss(
             self,
             features: Dict[str, torch.Tensor],
@@ -116,7 +132,10 @@ class MeanfuserAgent(AbstractAgent):
             predictions: Dict[str, torch.Tensor],
             tokens=None
     ):
-        loss_dict = self.meanfuser_model.get_meanfuser_loss(predictions, targets)
+        nll_multiplier = nll_warmup_multiplier(self._config.nll_warmup and self.training, self._epoch_progress)
+        loss_dict = self.meanfuser_model.get_meanfuser_loss(predictions, targets, nll_multiplier=nll_multiplier)
+        if "od_center_nll" in loss_dict or "road_boundary_nll_loss" in loss_dict:
+            loss_dict["nll_multiplier"] = loss_dict["loss"].new_tensor(nll_multiplier)
 
         if not self.training:
             if self.pdm_score_computer is not None:
@@ -126,40 +145,31 @@ class MeanfuserAgent(AbstractAgent):
         return loss_dict
 
     def get_optimizers(self) -> Union[Optimizer, Dict[str, Union[Optimizer, LRScheduler]]]:
-        if self._config.train_auxiliary_only:
-            trainable = (parameter for parameter in self.meanfuser_model.parameters() if parameter.requires_grad)
-            return torch.optim.AdamW(trainable, lr=self._lr, weight_decay=self._config.weight_decay)
-        
-        if self._config.scheduler_type == 'constant':
-            return torch.optim.Adam(self.meanfuser_model.parameters(), lr=self._lr)
-        elif self._config.scheduler_type == 'warmup_cos':
-            backbone_params_name = '_backbone.image_encoder'
-            img_backbone_params = list(
-                filter(lambda kv: backbone_params_name in kv[0], self.meanfuser_model.named_parameters()))
-            default_params = list(
-                filter(lambda kv: backbone_params_name not in kv[0], self.meanfuser_model.named_parameters()))
-            params_lr_dict = [
-                {'params': [tmp[1] for tmp in default_params]},
-                {
-                    'params': [tmp[1] for tmp in img_backbone_params],
-                    'lr': self._lr * self._config.lr_mult_backbone,
-                    'weight_decay': self._config.backbone_wd
-                }
-            ]
-            
-            optim = torch.optim.AdamW(params_lr_dict, lr=self._lr, weight_decay=self._config.weight_decay)
+        config = self._config
+        backbone_prefix = "_backbone.image_encoder."
+        trainable = [(name, param) for name, param in self.meanfuser_model.named_parameters()
+                     if param.requires_grad]
+        groups = perception_parameter_groups(
+            ((name, param) for name, param in trainable if not name.startswith(backbone_prefix)),
+            ("_od_head.center_scale.", "_vector_map_head.scale."),
+            config.scale_lr, config.scale_weight_decay,
+        )
+        backbone_params = [param for name, param in trainable if name.startswith(backbone_prefix)]
+        if backbone_params:
+            groups.append({"params": backbone_params, "lr": self._lr * config.lr_mult_backbone,
+                           "weight_decay": config.backbone_wd})
+        has_perception = config.use_od or config.use_road_boundary
+        if config.scheduler_type == "constant":
+            optimizer_cls = torch.optim.AdamW if has_perception else torch.optim.Adam
+            return optimizer_cls(groups, lr=self._lr, weight_decay=config.weight_decay)
+        if config.scheduler_type == "warmup_cos":
+            optimizer = torch.optim.AdamW(groups, lr=self._lr, weight_decay=config.weight_decay)
             scheduler = WarmupCosLR(
-                optim,
-                min_lr=1e-7,
-                epochs=self.max_epochs,
-                warmup_epochs=3,
+                optimizer, config.min_lr if has_perception else 1e-7,
+                total_steps=self.max_epochs, warmup_steps=config.lr_warmup_epochs if has_perception else 3,
             )
-            return{
-                "optimizer": optim,
-                "lr_scheduler": scheduler
-            }
-        else:
-            raise ValueError('Unsupported lr scheduler')
+            return {"optimizer": optimizer, "lr_scheduler": scheduler}
+        raise ValueError("Unsupported lr scheduler")
 
     def get_training_callbacks(self) -> List[pl.Callback]:
 
@@ -185,54 +195,3 @@ class MeanfuserAgent(AbstractAgent):
 
         lr_monitor = pl.callbacks.LearningRateMonitor(logging_interval="step")
         return [ckpt_callback, lr_monitor,]
-
-
-class WarmupCosLR(_LRScheduler):
-    def __init__(
-        self, optimizer, min_lr, warmup_epochs, epochs, last_epoch=-1, verbose=False
-    ) -> None:
-        self.min_lr = min_lr
-        self.lr = optimizer.param_groups[0]["lr"]
-        self.epochs = epochs
-        self.warmup_epochs = warmup_epochs
-        super(WarmupCosLR, self).__init__(optimizer, last_epoch)
-
-    def state_dict(self):
-        """Returns the state of the scheduler as a :class:`dict`.
-
-        It contains an entry for every variable in self.__dict__ which
-        is not the optimizer.
-        """
-        return {
-            key: value for key, value in self.__dict__.items() if key != "optimizer"
-        }
-
-    def load_state_dict(self, state_dict):
-        """Loads the schedulers state.
-
-        Args:
-            state_dict (dict): scheduler state. Should be an object returned
-                from a call to :meth:`state_dict`.
-        """
-        self.__dict__.update(state_dict)
-
-    def get_init_lr(self):
-        lr = self.lr / self.warmup_epochs
-        return lr
-
-    def get_lr(self):
-        if self.last_epoch < self.warmup_epochs:
-            lr = self.lr * (self.last_epoch + 1) / self.warmup_epochs
-        else:
-            lr = self.min_lr + 0.5 * (self.lr - self.min_lr) * (
-                1
-                + math.cos(
-                    math.pi
-                    * (self.last_epoch - self.warmup_epochs)
-                    / (self.epochs - self.warmup_epochs)
-                )
-            )
-        if "lr_scale" in self.optimizer.param_groups[0]:
-            return [lr * group["lr_scale"] for group in self.optimizer.param_groups]
-
-        return [lr for _ in self.optimizer.param_groups]

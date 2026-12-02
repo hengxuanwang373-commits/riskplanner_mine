@@ -1,7 +1,11 @@
+from contextlib import contextmanager, nullcontext
+
 import timm
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
+from torchvision.models import ResNet34_Weights
 
 from .camera_geometry import project
 
@@ -33,16 +37,31 @@ class GeometricFusion(nn.Module):
         tokens = torch.cat((tokens, self.unobserved.to(tokens.dtype).expand(len(tokens), -1, -1)), dim=1)
         mask = torch.cat((mask, ~mask.any(dim=1, keepdim=True)), dim=1)
         q = query.flatten(0, 1).unsqueeze(1)
-        cross, _ = self.attention(q, tokens, tokens, key_padding_mask=~mask, need_weights=False)
+        # Each flattened BEV cell attends independently. Split the batch axis
+        # to stay below the CUDA attention grid limit at large image batches.
+        chunk_size = 32768
+        attended = [
+            self.attention(queries, values, values, key_padding_mask=~valid, need_weights=False)[0]
+            for queries, values, valid in zip(q.split(chunk_size), tokens.split(chunk_size), mask.split(chunk_size))
+        ]
+        cross = attended[0] if len(attended) == 1 else torch.cat(attended, dim=0)
         fused = self.norm(q + cross)
         return self.output_norm(fused + self.ffn(fused)).reshape(batch, cells, -1)
 
 
 class SurroundTransFuserBackbone(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, *, initialize_image=True):
         super().__init__()
         self.image_encoder = timm.create_model("resnet34", features_only=True, pretrained=False,
                                                out_indices=(1, 2, 3, 4))
+        weights = ResNet34_Weights.IMAGENET1K_V1
+        if initialize_image and config.image_init_mode == "imagenet":
+            state = weights.get_state_dict(progress=True, check_hash=True)
+            for key in ("fc.weight", "fc.bias"):
+                state.pop(key)
+            self.image_encoder.load_state_dict(state, strict=True)
+        normalization = weights.transforms()
+        self.backbone_grad_checkpointing = config.backbone_grad_checkpointing
         channels = self.image_encoder.feature_info.channels()
         self.strides = self.image_encoder.feature_info.reduction()
         self.resolutions = (64, 32, 16, 8)
@@ -54,8 +73,8 @@ class SurroundTransFuserBackbone(nn.Module):
         self.position = nn.ParameterList()
         self.fusion = nn.ModuleList()
         self.smooth = nn.ModuleList()
-        self.register_buffer("mean", torch.tensor([.485, .456, .406])[None, :, None, None], persistent=False)
-        self.register_buffer("std", torch.tensor([.229, .224, .225])[None, :, None, None], persistent=False)
+        self.register_buffer("mean", torch.tensor(normalization.mean)[None, :, None, None], persistent=False)
+        self.register_buffer("std", torch.tensor(normalization.std)[None, :, None, None], persistent=False)
         xmin, ymin, xmax, ymax = config.bev_bounds
         for index, (image_channels, size) in enumerate(zip(channels, self.resolutions)):
             unit = (torch.arange(size) + .5) / size
@@ -65,23 +84,32 @@ class SurroundTransFuserBackbone(nn.Module):
                                  persistent=False)
             self.latent.append(nn.Parameter(torch.randn(1, 1, width) * .02))
             self.position.append(nn.Parameter(torch.randn(1, size * size, width) * .02))
-            self.fusion.append(GeometricFusion(image_channels, width, config.tf_num_head))
+            self.fusion.append(GeometricFusion(image_channels, width, config.fusion_num_heads))
             self.smooth.append(nn.Sequential(nn.Conv2d(width, width, 3, padding=1), nn.GroupNorm(8, width),
                                              nn.GELU()))
         self.shape_report = {}
-        stage = config.train_image_from
-        for name, module in self.image_encoder.named_children():
-            trainable = stage == "all" or (stage in ("layer3", "layer4") and name in ("layer3", "layer4")
-                                           and name >= stage)
-            module.requires_grad_(trainable)
-        self.train()
 
-    def train(self, mode=True):
-        super().train(mode)
-        for module in self.image_encoder.children():
-            if not any(parameter.requires_grad for parameter in module.parameters()):
-                module.eval()
-        return self
+    @contextmanager
+    def _batch_norm_recompute(self):
+        # Recompute in training mode with temporary buffers so BN updates only once.
+        buffers = []
+        for module in self.image_encoder.modules():
+            if isinstance(module, nn.BatchNorm2d) and module.training and module.track_running_stats:
+                for name in ("running_mean", "running_var", "num_batches_tracked"):
+                    original = getattr(module, name)
+                    buffers.append((module, name, original))
+                    setattr(module, name, original.clone())
+        try:
+            yield
+        finally:
+            for module, name, original in buffers:
+                setattr(module, name, original)
+
+    def _encode_images(self, image):
+        if self.backbone_grad_checkpointing and self.training and torch.is_grad_enabled():
+            return checkpoint(self.image_encoder, image, use_reentrant=False,
+                              context_fn=lambda: (nullcontext(), self._batch_norm_recompute()))
+        return self.image_encoder(image)
 
     def forward(self, features):
         images = features["images"]
@@ -92,9 +120,9 @@ class SurroundTransFuserBackbone(nn.Module):
             mask = features["camera_valid_mask"].flatten()
             stages = [stage.new_zeros((len(mask), *stage.shape[1:])).index_copy(
                 0, mask.nonzero().flatten(), stage
-            ) for stage in self.image_encoder(image[mask])]
+            ) for stage in self._encode_images(image[mask])]
         else:
-            stages = self.image_encoder(image)
+            stages = self._encode_images(image)
         embedding = self.camera_embedding + self.height_embedding
         bev = None
         pyramid = []

@@ -1,9 +1,11 @@
 export HYDRA_FULL_ERROR=1
 
-NAVSIM_WORKSPACE="xxx/navsim_workspace"  # Replace with your actual workspace path
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+NAVSIM_WORKSPACE="${NAVSIM_WORKSPACE:-$(dirname "$repo_root")}"
+cd "$repo_root"
 export NUPLAN_MAP_VERSION="nuplan-maps-v1.0"
-export NAVSIM_DEVKIT_ROOT="${NAVSIM_WORKSPACE}/MeanFuser"
-export NAVSIM_EXP_ROOT="${NAVSIM_WORKSPACE}/MeanFuser/exp"
+export NAVSIM_DEVKIT_ROOT="$repo_root"
+export NAVSIM_EXP_ROOT="$repo_root/exp"
 export OPENSCENE_DATA_ROOT="${NAVSIM_WORKSPACE}/dataset"
 export NUPLAN_MAPS_ROOT="$OPENSCENE_DATA_ROOT/maps"
 export NAVSIM_CACHE_ROOT="${NAVSIM_WORKSPACE}/cache"
@@ -35,3 +37,4 @@ python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_training.py \
     use_cache_without_dataset=True  \
     force_cache_computation=False \
     output_dir=$output_dir \
+    "$@"

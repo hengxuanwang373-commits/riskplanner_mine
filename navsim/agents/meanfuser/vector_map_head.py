@@ -1,4 +1,3 @@
-import math
 from typing import Dict, Tuple
 
 import torch
@@ -6,6 +5,7 @@ from scipy.optimize import linear_sum_assignment
 from torch import nn
 from torch.nn import functional as F
 
+from navsim.agents.meanfuser.laplace import LaplaceScaleHead, reset_legacy_scale_head
 from navsim.agents.meanfuser.meanfuser_config import MeanfuserConfig
 from navsim.agents.meanfuser.utils import positioned_bev_tokens
 
@@ -19,15 +19,14 @@ class VectorMapHead(nn.Module):
             raise ValueError("Road boundaries require at least two sample points")
         if not 0 < config.road_boundary_max_instances <= config.road_boundary_num_queries:
             raise ValueError("Road boundaries require 0 < max_instances <= num_queries")
-        if config.road_boundary_min_scale <= 0 or config.road_boundary_query_margin < 0:
-            raise ValueError("Road boundaries require a positive scale floor and nonnegative query margin")
+        if config.road_boundary_query_margin < 0:
+            raise ValueError("Road boundaries require a nonnegative query margin")
         if config.road_boundary_exist_pos_weight <= 0:
             raise ValueError("Road boundary existence requires a positive class weight")
 
         width = config.tf_d_model
         self.num_boundaries = config.road_boundary_num_queries
         self.num_points = config.road_boundary_num_points
-        self.min_scale = config.road_boundary_min_scale
         self._front_only = config.road_boundary_front_only
         bounds = config.road_boundary_bounds
         min_x, min_y, max_x, max_y = bounds
@@ -39,13 +38,15 @@ class VectorMapHead(nn.Module):
         self.position_proj = nn.Sequential(nn.Linear(2, width), nn.ReLU(), nn.Linear(width, width))
         self.instance_queries = nn.Embedding(self.num_boundaries, width)
         self.point_queries = nn.Embedding(self.num_points, width)
-        self.decoder = nn.TransformerDecoderLayer(
+        decoder_layer = nn.TransformerDecoderLayer(
             d_model=width,
             nhead=config.tf_num_head,
             dim_feedforward=config.tf_d_ffn,
             dropout=config.tf_dropout,
             batch_first=True,
         )
+        self.decoder = (decoder_layer if config.num_decoder_layers == 1
+                        else nn.TransformerDecoder(decoder_layer, config.num_decoder_layers))
         self.exist = nn.Linear(width, 1)
         self.point_regression = nn.Sequential(
             nn.Linear(width, width),
@@ -54,12 +55,12 @@ class VectorMapHead(nn.Module):
             nn.ReLU(),
         )
         self.location = nn.Linear(width, 2)
-        self.scale = nn.Linear(width, 2)
-        nn.init.constant_(self.scale.bias, math.log(math.expm1(2.0)))
+        self.scale = LaplaceScaleHead(width, config.min_scale, config.max_scale)
 
     def _load_from_state_dict(
         self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
     ):
+        reset_legacy_scale_head(state_dict, prefix, "scale", self.scale, "scale")
         bounds_key = prefix + "_trained_bounds"
         if prefix + "input_proj.weight" in state_dict:
             saved_bounds = state_dict.get(bounds_key)
@@ -78,7 +79,7 @@ class VectorMapHead(nn.Module):
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
 
-    def forward(self, bev_feature: torch.Tensor, *, scale_anchor_head_only=False) -> Dict[str, torch.Tensor]:
+    def forward(self, bev_feature: torch.Tensor) -> Dict[str, torch.Tensor]:
         batch_size = bev_feature.shape[0]
         memory = positioned_bev_tokens(bev_feature, self.input_proj, self.position_proj)
         # Each boundary/point pair has its own decoder token and attends to BEV.
@@ -89,16 +90,11 @@ class VectorMapHead(nn.Module):
 
         point_features = self.point_regression(points)
         location = self.location(point_features)
-        scale = self.scale(point_features)
-        outputs = {
+        return {
             "road_boundary_exist_logits": self.exist(points.mean(dim=2)).squeeze(-1),
             "road_boundary_mu": self._origin + self._extent * location.float().sigmoid(),
-            "road_boundary_scale": F.softplus(scale.float()) + self.min_scale,
+            "road_boundary_scale": self.scale(point_features),
         }
-        if scale_anchor_head_only:
-            anchor_scale = self.scale(point_features.detach()).float()
-            outputs["map_anchor_scale"] = F.softplus(anchor_scale) + self.min_scale
-        return outputs
 
 
 @torch.no_grad()
@@ -120,8 +116,8 @@ def match_road_boundaries(mu: torch.Tensor, gt: torch.Tensor) -> Tuple[torch.Ten
 
 
 def road_boundary_losses(
-    predictions: Dict[str, torch.Tensor], targets: Dict[str, torch.Tensor], positive_weight: float
-) -> Tuple[torch.Tensor, torch.Tensor]:
+    predictions: Dict[str, torch.Tensor], targets: Dict[str, torch.Tensor], positive_weight: float = 2.0
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     logits = predictions["road_boundary_exist_logits"].float()
     mu = predictions["road_boundary_mu"].float()
     scale = predictions["road_boundary_scale"].float()
@@ -143,7 +139,9 @@ def road_boundary_losses(
     scales = torch.cat(matched_scale)
     gt = torch.cat(matched_gt)
     if gt.numel():
-        nll = -torch.distributions.Laplace(locations, scales).log_prob(gt).mean()
+        l1 = F.l1_loss(locations, gt)
+        nll = -torch.distributions.Laplace(locations.detach(), scales).log_prob(gt).mean()
     else:
-        nll = locations.sum() + scales.sum()
-    return exist_loss, nll
+        l1 = locations.sum() * 0.0
+        nll = locations.sum() * 0.0 + scales.sum() * 0.0
+    return exist_loss, l1, nll

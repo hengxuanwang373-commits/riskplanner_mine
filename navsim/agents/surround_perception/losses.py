@@ -9,7 +9,7 @@ from .camera_geometry import visible, xy_at_height
 
 
 def laplace_nll(mu, scale, gt):
-    return (mu - gt).abs() / scale + torch.log(2 * scale)
+    return -torch.distributions.Laplace(mu.detach(), scale).log_prob(gt)
 
 
 def masked_mean(values, mask):
@@ -82,7 +82,7 @@ def match_boundaries(mu, gt, point_mask, matching_cost="ordered", *, return_reve
     return (*result, reverse) if return_reverse else result
 
 
-def perception_losses(features, targets, pred, od_positive_weight=4., map_positive_weight=4.,
+def perception_losses(features, targets, pred, od_positive_weight=4., map_positive_weight=2.,
                       map_matching_cost="ordered", map_centroid_weight=0.,
                       map_bce_positive_max_distance=None, supervision_stats=None,
                       compare_map_bce_gate=False, scale_anchor_weight=0., map_use_meanfuser_settings=False):
@@ -96,7 +96,6 @@ def perception_losses(features, targets, pred, od_positive_weight=4., map_positi
         matches = []
         references = []
         anchor_scales = []
-        anchor_output = pred.get("od_anchor_scale", scale)
         for i in range(len(boxes)):
             # Nominal-height coverage can differ from a labeled center's true-height coverage.
             unseen = targets["agent_labels"][i] & ~targets["agent_visible_mask"][i]
@@ -110,13 +109,13 @@ def perception_losses(features, targets, pred, od_positive_weight=4., map_positi
             matches.append((boxes[i, queries], scale[i, queries], gt[indices]))
             if scale_anchor_weight:
                 references.append(targets["od_reference_scale"][i, eligible][indices])
-                anchor_scales.append(anchor_output[i, queries])
+                anchor_scales.append(scale[i, queries])
         mu, scale, gt = map(torch.cat, zip(*matches))
         count = max(len(gt), 1)
         losses.update(
             od_exist_loss=existence_bce(logits, existence, supervised, od_positive_weight),
             od_center_nll=laplace_nll(mu[:, :2], scale, gt[:, :2]).sum() / (2 * count),
-            od_center_mae=(mu[:, :2] - gt[:, :2]).abs().sum().detach() / (2 * count),
+            od_center_l1=(mu[:, :2] - gt[:, :2]).abs().sum() / (2 * count),
             od_size_loss=(mu[:, 3:] - gt[:, 3:]).abs().sum() / (2 * count),
             od_heading_loss=(1 - (mu[:, 2] - gt[:, 2]).cos()).sum() / count,
         )
@@ -125,8 +124,8 @@ def perception_losses(features, targets, pred, od_positive_weight=4., map_positi
             losses["od_scale_anchor_loss"] = scale_anchor_weight * penalty.sum() / (2 * count)
     if "road_boundary_mu" in pred:
         if map_use_meanfuser_settings:
-            exist, nll = road_boundary_losses(pred, targets, map_positive_weight)
-            losses.update(map_exist_loss=exist, map_point_nll=nll)
+            exist, l1, nll = road_boundary_losses(pred, targets, map_positive_weight)
+            losses.update(map_exist_loss=exist, map_point_l1=l1, map_point_nll=nll)
             return losses
         mu, scale = pred["road_boundary_mu"].float(), pred["road_boundary_scale"].float()
         logits = pred["road_boundary_exist_logits"].float()
@@ -141,7 +140,6 @@ def perception_losses(features, targets, pred, od_positive_weight=4., map_positi
         matches = []
         references = []
         anchor_scales = []
-        anchor_output = pred.get("map_anchor_scale", scale)
         for i in range(len(mu)):
             mask = targets["road_boundary_point_visible_mask"][i]
             instances = mask.any(dim=-1)
@@ -151,7 +149,7 @@ def perception_losses(features, targets, pred, od_positive_weight=4., map_positi
             if scale_anchor_weight:
                 reference = targets["map_reference_scale"][i, instances][matched]
                 references.append(torch.where(reverse[:, None, None], reference.flip(1), reference))
-                anchor_scales.append(anchor_output[i, queries])
+                anchor_scales.append(scale[i, queries])
             if legacy_labels is not None:
                 legacy_labels[i, queries] = 1
             positive_queries = queries
@@ -173,7 +171,7 @@ def perception_losses(features, targets, pred, od_positive_weight=4., map_positi
         losses.update(
             map_exist_loss=existence_bce(logits, existence, supervised, map_positive_weight),
             map_point_nll=masked_mean(laplace_nll(mu, scale, gt), point_mask[..., None]),
-            map_point_mae=masked_mean((mu - gt).abs(), point_mask[..., None]).detach(),
+            map_point_l1=masked_mean((mu - gt).abs(), point_mask[..., None]),
         )
         if scale_anchor_weight:
             penalty = scale_shrink_penalty(torch.cat(anchor_scales), torch.cat(references))

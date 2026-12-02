@@ -51,14 +51,14 @@ def build_datasets(cfg: DictConfig, agent: AbstractAgent) -> Tuple[Dataset, Data
     original_sensor_path = Path(cfg.original_sensor_path)
 
     train_scene_loader = SceneLoader(
-        original_sensor_path=original_sensor_path,
+        sensor_blobs_path=original_sensor_path,
         data_path=data_path,
         scene_filter=train_scene_filter,
         sensor_config=agent.get_sensor_config(),
     )
 
     val_scene_loader = SceneLoader(
-        original_sensor_path=original_sensor_path,
+        sensor_blobs_path=original_sensor_path,
         data_path=data_path,
         scene_filter=val_scene_filter,
         sensor_config=agent.get_sensor_config(),

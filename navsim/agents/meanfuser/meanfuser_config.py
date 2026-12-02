@@ -110,6 +110,7 @@ class MeanfuserConfig:
     tf_d_model: int = 128
     tf_d_ffn: int = 1024
     tf_num_layers: int = 3
+    num_decoder_layers: int = 1  # Optional OD and vector map heads
     tf_num_head: int = 8
     tf_dropout: float = 0.0
 
@@ -121,6 +122,15 @@ class MeanfuserConfig:
     meanflow_loss_weight: float = 7.0
     arm_loss_weight: float = 2.0
 
+    # Shared Laplace scale and perception training settings
+    min_scale: float = 0.3
+    max_scale: float = 10.0
+    scale_lr: float = 1e-4
+    scale_weight_decay: float = 1e-2
+    min_lr: float = 1e-5
+    lr_warmup_epochs: int = 2
+    nll_warmup: bool = True
+
     # Vector road boundaries in ego-frame meters
     use_road_boundary: bool = False
     train_road_boundary_only: bool = False
@@ -129,17 +139,15 @@ class MeanfuserConfig:
     road_boundary_max_instances: int = 32
     road_boundary_num_queries: int = 32
     road_boundary_query_margin: float = 10.0
-    road_boundary_min_scale: float = 0.05
-    road_boundary_exist_pos_weight: float = 4.0
+    road_boundary_exist_pos_weight: float = 2.0
     road_boundary_exist_loss_weight: float = 1.0
+    road_boundary_l1_loss_weight: float = 1.0
     road_boundary_nll_loss_weight: float = 1.0
 
     # Current-frame vehicle detection
     use_od: bool = False
-    use_od_keypoint_laplace: bool = False
-    od_keypoint_min_scale: float = 0.05
+    use_od_center_laplace: bool = True
     od_center_nll_weight: float = 1.0
-    od_corner_nll_weight: float = 1.0
     train_od_only: bool = False
     od_train_camera_fov_only: bool = False
     train_perception_only: bool = False
