@@ -1,0 +1,26 @@
+defaults:
+  - surround_perception_cam6_highres
+  - _self_
+
+output_dir: logs/heatmap_od/${now:%Y%m%d_%H%M%S}
+warm_start_checkpoint: ${oc.env:CAM6_HEATMAP_BASE_CHECKPOINT,logs/1202/20261202_205844_cam6_highres_epoch16_ddp4_20e.6JTV5L/checkpoints/epoch12-step8255.ckpt}
+legacy_bce_warm_start: false
+staged_heatmap_finetune: true
+
+model:
+  use_heatmap_od: true
+  od_decoder_dropout: 0.15
+  od_match_center_weight: 0.40
+  od_heatmap_loss_weight: 1.0
+  od_corridor: [-10.0, 32.0, 12.0]
+  corridor_pos_weight: 1.75
+  drivable_fp_weight: 1.75
+  lr: 1e-4
+  image_lr: 1.5e-5
+  bev_finetune_lr: 3e-5
+  scale_lr: 3e-5
+  min_lr: 5e-6
+
+trainer:
+  strategy: ddp_find_unused_parameters_true
+  max_epochs: 10

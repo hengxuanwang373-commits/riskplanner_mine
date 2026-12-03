@@ -67,6 +67,13 @@ class SurroundPerceptionConfig:
     od_scale_calibration: Optional[Tuple[float, float, float]] = None
     scale_anchor_weight: float = 0.
     map_use_meanfuser_settings: bool = True
+    use_heatmap_od: bool = False
+    od_decoder_dropout: float = 0.15
+    od_heatmap_loss_weight: float = 1.0
+    od_corridor: Tuple[float, float, float] = (-10., 32., 12.)
+    corridor_pos_weight: float = 1.75
+    drivable_fp_weight: float = 1.75
+    bev_finetune_lr: float = 3e-5
 
     def __post_init__(self):
         if not self.camera_names or set(self.camera_names) - set(CAMERAS):
@@ -116,6 +123,19 @@ class SurroundPerceptionConfig:
             raise ValueError("Focal and direction loss require the full-range Map supervision path")
         if not self.use_od_center_laplace or not 0 < self.num_bounding_boxes <= self.od_num_queries:
             raise ValueError("Surround OD requires center scales and enough queries for the target slots")
+        if self.use_heatmap_od:
+            if (self.task != "joint" or not self.use_focal_existence or not self.use_bev_semantic
+                    or self.od_num_queries != 64 or not 0.15 <= self.od_decoder_dropout < 1.):
+                raise ValueError("Heatmap OD requires joint focal training with semantics, 64 queries and dropout >= 0.15")
+            xmin, xmax, half_width = self.od_corridor
+            if not all(map(math.isfinite, self.od_corridor)) or xmin >= xmax or half_width <= 0.:
+                raise ValueError("OD corridor requires finite (min_x, max_x, half_width)")
+            for weight in (self.od_heatmap_loss_weight, self.corridor_pos_weight, self.drivable_fp_weight):
+                if not math.isfinite(weight) or weight <= 0.:
+                    raise ValueError("Heatmap OD loss weights must be positive and finite")
+            rates = (self.min_lr, self.lr, self.image_lr, self.scale_lr, self.bev_finetune_lr)
+            if not 0. < self.min_lr or any(not math.isfinite(lr) or lr < self.min_lr for lr in rates):
+                raise ValueError("Heatmap fine-tune learning rates must be finite and at least min_lr")
 
     @property
     def bev_radius(self):

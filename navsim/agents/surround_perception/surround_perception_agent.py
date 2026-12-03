@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import json
 import math
 from pathlib import Path
@@ -9,6 +10,7 @@ from navsim.agents.abstract_agent import AbstractAgent
 from navsim.agents.meanfuser.perception_training import WarmupCosLR, perception_parameter_groups
 from navsim.common.dataclasses import SensorConfig
 
+from .heatmap_od import center_heatmap_loss
 from .losses import foreground_dice_loss, perception_losses
 from .od_scale_calibration import calibrate_od_scale
 from .surround_perception_features import SurroundFeatureBuilder
@@ -38,6 +40,7 @@ class SurroundPerceptionAgent(AbstractAgent):
         self.checkpoint = checkpoint
         self.legacy_bce_warm_start = legacy_bce_warm_start
         self.legacy_bias_shifts = {}
+        self.heatmap_warm_start_report = None
         self._checkpoint_initialized = False
         self.model = SurroundPerceptionModel(config, initialize_image=initialize_image and checkpoint is None)
 
@@ -53,7 +56,8 @@ class SurroundPerceptionAgent(AbstractAgent):
     def initialize(self):
         if self.checkpoint is None or self._checkpoint_initialized:
             return
-        state, saved = read_perception_checkpoint(self.checkpoint, mmap=self.legacy_bce_warm_start)
+        state, saved = read_perception_checkpoint(self.checkpoint,
+                                                  mmap=self.legacy_bce_warm_start or self.config.use_heatmap_od)
         if self.legacy_bce_warm_start:
             if not self.config.use_focal_existence or saved is None or saved.get("use_focal_existence", False):
                 raise ValueError("BCE bias correction requires a legacy BCE checkpoint and focal supervision")
@@ -81,7 +85,10 @@ class SurroundPerceptionAgent(AbstractAgent):
                              ("semantic_head.", self.model.semantic_head)):
             if head is None:
                 state = {key: value for key, value in state.items() if not key.startswith(prefix)}
-        self.model.load_state_dict(state, strict=True)
+        if self.config.use_heatmap_od and saved is not None and not saved.get("use_heatmap_od", False):
+            self.heatmap_warm_start_report = self._load_heatmap_base(state)
+        else:
+            self.model.load_state_dict(state, strict=True)
         if self.legacy_bce_warm_start:
             weights = (
                 ("od_exist_logits", self.model.od_head.exist, 4.0),
@@ -97,6 +104,39 @@ class SurroundPerceptionAgent(AbstractAgent):
             print(f"Loaded {len(state)}/{len(model_state)} model keys strictly from {self.checkpoint}; "
                   "missing=0, unexpected=0", flush=True)
         self._checkpoint_initialized = True
+
+    def _load_heatmap_base(self, state):
+        removed = {"od_head.queries.weight", "od_head.center.weight", "od_head.center.bias"}
+        new = {key for key in self.model.state_dict()
+               if key.startswith(("od_head.heatmap.", "od_head.center_delta."))}
+        expected = (self.model.state_dict().keys() - new) | removed
+        missing, unexpected = sorted(expected - state.keys()), sorted(state.keys() - expected)
+        if missing or unexpected:
+            raise RuntimeError(f"Heatmap source key mismatch: missing={missing}, unexpected={unexpected}")
+        report = {"checkpoint": str(Path(self.checkpoint).resolve()), "strict_modules": {},
+                  "new_state_keys": sorted(new), "removed_state_keys": sorted(removed)}
+        modules = {"resnet34": ("backbone.image_encoder.", self.model.backbone.image_encoder),
+                   "fusion": ("backbone.", self.model.backbone),
+                   "bev_encoder": ("bev_encoder.", self.model.bev_encoder),
+                   "semantic_head": ("semantic_head.", self.model.semantic_head),
+                   "map_head": ("map_head.", self.model.map_head)}
+        for name, (prefix, module) in modules.items():
+            values = {key[len(prefix):]: value for key, value in state.items() if key.startswith(prefix)}
+            result = module.load_state_dict(values, strict=True)
+            count = len(values)
+            if name == "fusion":
+                count -= report["strict_modules"]["resnet34"]["keys"]
+            report["strict_modules"][name] = {
+                "keys": count, "missing": len(result.missing_keys), "unexpected": len(result.unexpected_keys),
+            }
+        od = OrderedDict((key[len("od_head."):], value) for key, value in state.items()
+                         if key.startswith("od_head.") and key not in removed)
+        od._metadata = self.model.od_head.state_dict()._metadata
+        result = self.model.od_head.load_state_dict(od, strict=False)
+        if {"od_head." + key for key in result.missing_keys} != new or result.unexpected_keys:
+            raise RuntimeError(f"Unexpected OD initialization result: {result}")
+        report["od_reused_keys"] = len(od)
+        return report
 
     def existence_warm_start_stats(self, predictions):
         report = {}
@@ -143,7 +183,12 @@ class SurroundPerceptionAgent(AbstractAgent):
             if config.use_focal_existence else (1.0, 1.0),
             map_match_weights=(config.map_match_class_weight, config.map_match_point_weight),
             with_map_direction=config.map_dir_loss_weight > 0,
+            heatmap_config=config if config.use_heatmap_od else None,
         )
+        if "od_heatmap_logits" in predictions:
+            losses["od_heatmap_loss"] = center_heatmap_loss(
+                predictions["od_heatmap_logits"], targets["agent_states"], targets["agent_visible_mask"], config,
+            )
         if config.use_focal_existence:
             for name in ("od_exist_loss", "map_exist_loss"):
                 if name in losses:
@@ -164,6 +209,7 @@ class SurroundPerceptionAgent(AbstractAgent):
             "bev_semantic_loss": config.bev_semantic_weight,
             "bev_semantic_dice_loss": config.bev_semantic_dice_weight,
             "map_dir_loss": config.map_dir_loss_weight,
+            "od_heatmap_loss": config.od_heatmap_loss_weight,
         }
 
     def get_optimizers(self, total_steps=None, steps_per_epoch=None):

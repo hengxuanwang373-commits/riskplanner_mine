@@ -17,6 +17,9 @@ from torch.utils.data import DataLoader
 
 from navsim.agents.meanfuser.perception_training import nll_warmup_multiplier
 from navsim.agents.surround_perception.dataset import ScaleReferenceDataset, SurroundDataset
+from navsim.agents.surround_perception.heatmap_training import (
+    THRESHOLDS, apply_training_stage, od_nll_multiplier, planning_counts, staged_optimizer,
+)
 from navsim.agents.surround_perception.metrics import PerceptionMetrics, od_detection_counts
 from navsim.agents.surround_perception.surround_perception_agent import (
     SurroundPerceptionAgent,
@@ -45,6 +48,12 @@ class PerceptionTraining(pl.LightningModule):
         steps_per_epoch = math.ceil(self.trainer.num_training_batches / self.trainer.accumulate_grad_batches)
         return self.agent.get_optimizers(total_steps, steps_per_epoch)
 
+    def loss_weights(self, stage, batch_idx, multiplier):
+        return self.agent.objective_weights(multiplier)
+
+    def record_step(self, stage, batch_idx, losses, objective, loss):
+        pass
+
     def _step(self, batch, stage, batch_idx):
         features, targets = batch
         anchor_weight = self.scale_anchor_weight
@@ -64,7 +73,7 @@ class PerceptionTraining(pl.LightningModule):
             config.nll_warmup and stage == "train", progress, config.nll_warmup_epochs,
         )
         supervision["nll_multiplier"] = multiplier
-        weights = self.agent.objective_weights(multiplier)
+        weights = self.loss_weights(stage, batch_idx, multiplier)
         objective = {key: value * weights.get(key, 1.) for key, value in losses.items()}
         loss = sum(objective.values())
         legacy_map_bce = supervision.pop("map_exist_loss_legacy", None)
@@ -80,6 +89,7 @@ class PerceptionTraining(pl.LightningModule):
             losses["map_exist_loss"] = legacy_map_bce
             loss = loss + legacy_map_bce - objective["map_exist_loss"]
         logged = {**losses, **supervision, "loss": loss}
+        self.record_step(stage, batch_idx, losses, objective, loss)
         batch_size = len(features["images"])
         if stage == "train" and "map_dir_loss" in logged:
             self.log("train/map_dir_loss", logged.pop("map_dir_loss"), on_step=False, on_epoch=True,
@@ -144,6 +154,7 @@ class PerceptionTraining(pl.LightningModule):
                 predicted, expected = prediction == label, target == label
                 self.bev_overlap[index, 0] += (predicted & expected).sum()
                 self.bev_overlap[index, 1] += (predicted | expected).sum()
+        return outputs
 
     def _gather_objects(self, value):
         if torch.distributed.is_initialized():
@@ -215,6 +226,84 @@ class PerceptionTraining(pl.LightningModule):
                    self.output / "perception.ckpt")
 
 
+class HeatmapPerceptionTraining(PerceptionTraining):
+    def configure_optimizers(self):
+        total = self.trainer.estimated_stepping_batches
+        steps = math.ceil(self.trainer.num_training_batches / self.trainer.accumulate_grad_batches)
+        return staged_optimizer(self.agent.model, steps, total, self.agent.config)
+
+    def on_train_epoch_start(self):
+        apply_training_stage(self.agent.model, self.optimizers(use_pl_optimizer=False), self.current_epoch)
+
+    def loss_weights(self, stage, batch_idx, multiplier):
+        weights = super().loss_weights(stage, batch_idx, multiplier)
+        if stage == "train":
+            weights["od_center_nll"] = self.agent.config.od_center_nll_weight * od_nll_multiplier(
+                self.current_epoch, batch_idx, self.trainer.num_training_batches)
+        return weights
+
+    def record_step(self, stage, batch_idx, losses, objective, loss):
+        if stage != "train" or self.current_epoch != 0 or batch_idx != 0:
+            return
+        names = list(losses)
+        values = torch.stack([losses[key].detach().float() for key in names] + [loss.detach().float()])
+        if not self.trainer.strategy.reduce(torch.isfinite(values).all().int(), reduce_op="min").item():
+            raise RuntimeError(f"Nonfinite initial heatmap fine-tune loss: {dict(zip(names, values.tolist()))}")
+        means = self.trainer.strategy.reduce(values, reduce_op="mean")
+        if self.trainer.is_global_zero:
+            report = dict(zip([*names, "total"], means.tolist()))
+            report["weighted_od_center_nll_rank0"] = float(objective["od_center_nll"].detach())
+            print(f"Initial real-batch losses (rank mean): {json.dumps(report)}", flush=True)
+            save_json(self.output / "initial_losses.json", report)
+
+    def on_before_optimizer_step(self, optimizer):
+        super().on_before_optimizer_step(optimizer)
+        if self.global_step == 0 or self._stage_reported_epoch != self.current_epoch:
+            self._stage_reported_epoch = self.current_epoch
+            bn = [module for module in self.agent.model.backbone.image_encoder.modules()
+                  if isinstance(module, torch.nn.BatchNorm2d)]
+            groups = {
+                group["name"]: dict(lr=group["lr"],
+                                    parameters=len(group["params"]),
+                                    trainable=sum(p.requires_grad for p in group["params"]),
+                                    with_gradient=sum(p.grad is not None for p in group["params"]))
+                for group in optimizer.param_groups
+            }
+            report = dict(epoch=self.current_epoch, global_step=self.global_step,
+                          resnet_bn_training=sum(module.training for module in bn), resnet_bn_total=len(bn),
+                          groups=groups)
+            reports = self._gather_objects(report)
+            if self.trainer.is_global_zero:
+                save_json(self.output / f"stages_epoch_{self.current_epoch:03}.json", reports)
+
+    def on_train_start(self):
+        self._stage_reported_epoch = None
+
+    def on_validation_epoch_start(self):
+        super().on_validation_epoch_start()
+        self.planning = torch.zeros((len(THRESHOLDS), 5), dtype=torch.long, device=self.device)
+
+    def validation_step(self, batch, batch_idx):
+        outputs = super().validation_step(batch, batch_idx)
+        self.planning += planning_counts(batch[1], outputs, self.agent.config).to(self.device)
+
+    def on_validation_epoch_end(self):
+        super().on_validation_epoch_end()
+        if self.trainer.sanity_checking:
+            return
+        counts = self.trainer.strategy.reduce(self.planning, reduce_op="sum")
+        metrics = {}
+        for threshold, (frames, predicted, gt, matched, fp) in zip(THRESHOLDS, counts):
+            suffix = f"{round(threshold * 100):03}"
+            metrics.update({
+                f"val/od_corridor_precision_{suffix}": matched / predicted.clamp_min(1),
+                f"val/od_corridor_recall_{suffix}": matched / gt.clamp_min(1),
+                f"val/od_corridor_f1_{suffix}": 2 * matched / (predicted + gt).clamp_min(1),
+                f"val/od_road_fp_per_frame_{suffix}": fp / frames.clamp_min(1),
+            })
+        self.log_dict(metrics)
+
+
 def log_splits(log_root, train_names, val_names):
     paths = sorted(log_root.glob("*.pkl"))
     if train_names is None and val_names is None and log_root.name == "mini":
@@ -236,6 +325,12 @@ def main(cfg):
     torch.set_float32_matmul_precision("high")
     root = Path(cfg.dataset_root)
     output = Path(cfg.output_dir)
+    staged = cfg.get("staged_heatmap_finetune", False)
+    if staged:
+        if cfg.mode != "train" or not cfg.warm_start_checkpoint or cfg.checkpoint or cfg.resume_checkpoint:
+            raise ValueError("Heatmap fine-tune starts from model weights only; set warm_start_checkpoint")
+        if cfg.trainer.strategy != "ddp_find_unused_parameters_true":
+            raise ValueError("Dynamic freezing requires DDP unused-parameter detection")
     output.mkdir(parents=True, exist_ok=True)
     overrides = OmegaConf.to_container(cfg.model, resolve=True)
     if cfg.mode == "train" and not cfg.checkpoint and cfg.warm_start_checkpoint:
@@ -246,6 +341,8 @@ def main(cfg):
         legacy = {"od_center_min_scale", "road_boundary_min_scale", "warmup_steps", "train_image_from"}
         overrides = {**{key: value for key, value in (saved or {}).items() if key not in legacy}, **overrides}
     config = replace(SurroundPerceptionConfig(), **overrides)
+    if staged and not config.use_heatmap_od:
+        raise ValueError("Heatmap fine-tune requires use_heatmap_od")
     checkpoint = cfg.checkpoint or (cfg.warm_start_checkpoint if cfg.mode == "train" else None)
     legacy_bce = cfg.get("legacy_bce_warm_start", False) and cfg.mode == "train"
     if legacy_bce and (not cfg.warm_start_checkpoint or cfg.checkpoint or cfg.resume_checkpoint):
@@ -253,6 +350,12 @@ def main(cfg):
     agent = SurroundPerceptionAgent(config, checkpoint if not cfg.resume_checkpoint else None,
                                     initialize_image=not cfg.resume_checkpoint, legacy_bce_warm_start=legacy_bce)
     agent.initialize()
+    if staged:
+        if agent.heatmap_warm_start_report is None:
+            raise ValueError("Heatmap fine-tune requires a legacy OD checkpoint for initialization")
+        if int(os.environ.get("RANK", "0")) == 0:
+            save_json(output / "checkpoint_load.json", agent.heatmap_warm_start_report)
+            print(f"Heatmap model initialization: {json.dumps(agent.heatmap_warm_start_report)}", flush=True)
     reference_dir = cfg.get("scale_reference_dir")
     if cfg.mode == "train" and config.scale_anchor_weight and not reference_dir:
         raise ValueError("Set scale_reference_dir to train with scale_anchor_weight")
@@ -295,7 +398,8 @@ def main(cfg):
     if cfg.get("tensorboard", False):
         loggers.append(TensorBoardLogger(str(output), name="tensorboard"))
     trainer = pl.Trainer(default_root_dir=output, logger=loggers, **trainer_args)
-    module = PerceptionTraining(agent, output, scale_anchor_weight=anchor_weight)
+    module_class = HeatmapPerceptionTraining if staged else PerceptionTraining
+    module = module_class(agent, output, scale_anchor_weight=anchor_weight)
     if cfg.mode == "train":
         trainer.fit(module, loaders["train"], loaders["val"], ckpt_path=cfg.resume_checkpoint)
     else:

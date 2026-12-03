@@ -8,6 +8,7 @@ from navsim.agents.meanfuser.modules import SemanticMapHead
 from navsim.agents.meanfuser.od_head import ODHead
 from navsim.agents.meanfuser.vector_map_head import VectorMapHead
 
+from .heatmap_od import HeatmapODHead
 from .surround_transfuser_backbone import SurroundTransFuserBackbone
 
 
@@ -53,7 +54,8 @@ class SurroundPerceptionModel(nn.Module):
         self.bev_encoder = SharedBEVEncoder(config.bev_features_channels)
         self.semantic_head = (SemanticMapHead(config, output_size=config.bev_semantic_frame)
                               if config.use_bev_semantic else None)
-        self.od_head = ODHead(config) if config.task != "map" else None
+        head = HeatmapODHead if config.use_heatmap_od else ODHead
+        self.od_head = head(config) if config.task != "map" else None
         map_config = config
         if config.map_use_meanfuser_settings and config.task != "od":
             map_config = replace(config, tf_d_model=MeanfuserConfig.tf_d_model,

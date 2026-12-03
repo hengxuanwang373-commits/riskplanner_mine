@@ -7,6 +7,7 @@ from navsim.agents.meanfuser.od_head import match_od_boxes
 from navsim.agents.meanfuser.vector_map_head import road_boundary_losses
 
 from .camera_geometry import visible, xy_at_height
+from .heatmap_od import drivable_at, in_corridor
 
 
 def laplace_nll(mu, scale, gt):
@@ -120,7 +121,7 @@ def perception_losses(features, targets, pred, od_positive_weight=4., map_positi
                       map_bce_positive_max_distance=None, supervision_stats=None,
                       compare_map_bce_gate=False, scale_anchor_weight=0., map_use_meanfuser_settings=False,
                       focal=None, od_match_weights=(1., 1.), map_match_weights=(2., .5),
-                      with_map_direction=False):
+                      with_map_direction=False, heatmap_config=None):
     losses = {}
     if "od_boxes" in pred:
         boxes, scale = pred["od_boxes"].float(), pred["od_center_scale"].float()
@@ -130,6 +131,7 @@ def perception_losses(features, targets, pred, od_positive_weight=4., map_positi
             supervised = (visible(xy_at_height(boxes[..., :2], .5), features) if focal is None
                           else torch.empty_like(existence, dtype=torch.bool))
         matches = []
+        positive_weights = []
         references = []
         anchor_scales = []
         for i in range(len(boxes)):
@@ -147,16 +149,29 @@ def perception_losses(features, targets, pred, od_positive_weight=4., map_positi
                                               class_weight=od_match_weights[0], center_weight=od_match_weights[1])
             existence[i, queries] = 1
             matches.append((boxes[i, queries], scale[i, queries], gt[indices]))
+            if heatmap_config is not None:
+                corridor = in_corridor(gt[indices, :2], heatmap_config.od_corridor)
+                positive_weights.append((queries, torch.where(corridor, heatmap_config.corridor_pos_weight, 1.)))
             if scale_anchor_weight:
                 references.append(targets["od_reference_scale"][i, eligible][indices])
                 anchor_scales.append(scale[i, queries])
         mu, scale, gt = map(torch.cat, zip(*matches))
         count = max(len(gt), 1)
+        center_error = (mu[:, :2] - gt[:, :2]).abs()
+        element_weight = None
+        if heatmap_config is not None:
+            road = drivable_at(targets["bev_semantic_map"], boxes[..., :2].detach(), heatmap_config.bev_bounds)
+            element_weight = torch.where(road & ~existence.bool(), heatmap_config.drivable_fp_weight, 1.)
+            # Scatter by match order; boolean indexing would sort within each frame.
+            for i, (queries, weight) in enumerate(positive_weights):
+                element_weight[i, queries] = weight
+            center_error = center_error * torch.cat([weight for _, weight in positive_weights])[:, None]
         losses.update(
             od_exist_loss=(existence_bce(logits, existence, supervised, od_positive_weight) if focal is None
-                           else normalized_focal_loss(logits, existence, supervised, *focal)),
+                           else normalized_focal_loss(logits, existence, supervised, *focal,
+                                                      element_weight=element_weight)),
             od_center_nll=laplace_nll(mu[:, :2], scale, gt[:, :2]).sum() / (2 * count),
-            od_center_l1=(mu[:, :2] - gt[:, :2]).abs().sum() / (2 * count),
+            od_center_l1=center_error.sum() / (2 * count),
             od_size_loss=(mu[:, 3:] - gt[:, 3:]).abs().sum() / (2 * count),
             od_heading_loss=(1 - (mu[:, 2] - gt[:, 2]).cos()).sum() / count,
         )

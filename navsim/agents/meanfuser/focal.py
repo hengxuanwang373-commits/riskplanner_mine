@@ -19,8 +19,10 @@ def focal_assignment_cost(logits, alpha, gamma):
     return positive - negative
 
 
-def normalized_focal_loss(logits, labels, supervised, alpha, gamma):
+def normalized_focal_loss(logits, labels, supervised, alpha, gamma, *, element_weight=None):
     loss = sigmoid_focal_loss(logits, labels, alpha, gamma)
+    if element_weight is not None:
+        loss = loss * element_weight
     count = labels.sum()
     if dist.is_initialized():
         # DDP averages gradients, so use the mean positive count across ranks.
