@@ -8,10 +8,11 @@ from scipy.optimize import linear_sum_assignment
 import torch
 from torch.nn import functional as F
 
+from navsim.agents.meanfuser.focal import sigmoid_focal_loss
 from navsim.agents.meanfuser.od_head import match_od_boxes
 
 from .camera_geometry import visible, xy_at_height
-from .losses import laplace_nll, match_boundaries
+from .losses import laplace_nll, match_boundaries, od_background_mask
 from .od_scale_calibration import calibrate_od_scale
 
 
@@ -35,9 +36,36 @@ def assignments(cost, radius):
     return qi[keep], ti[keep]
 
 
+@torch.no_grad()
+def od_detection_counts(targets, outputs):
+    """Frames, confident predictions, visible labels, and 2 m one-to-one matches."""
+    centers = outputs["od_boxes"][..., :2].float().cpu()
+    scores = outputs["od_exist_logits"].float().cpu()
+    gt_centers = targets["agent_states"][..., :2].float().cpu()
+    visible_mask = targets["agent_visible_mask"].cpu()
+    predicted = expected = matched = 0
+    for xy, logits, gt, mask in zip(centers, scores, gt_centers, visible_mask):
+        confident = xy[logits >= 0]
+        visible_gt = gt[mask]
+        predicted += len(confident)
+        expected += len(visible_gt)
+        matched += len(assignments(torch.cdist(confident, visible_gt), 2.0)[0])
+    return len(centers), predicted, expected, matched
+
+
 class PerceptionMetrics:
     def __init__(self, confidence=.5, od_distance=2., map_distance=2., map_positive_weight=2.,
-                 od_scale_calibration=None, report_map_geometry=False, scale_bounds=(0.3, 10.0)):
+                 od_scale_calibration=None, report_map_geometry=False, scale_bounds=(0.3, 10.0),
+                 focal_config=None):
+        self.focal = None
+        self.od_match = {}
+        self.map_match = {}
+        if focal_config is not None:
+            self.focal = (focal_config.focal_alpha, focal_config.focal_gamma)
+            self.od_match = dict(focal=self.focal, class_weight=focal_config.od_match_class_weight,
+                                 center_weight=focal_config.od_match_center_weight)
+            self.map_match = dict(focal=self.focal, class_weight=focal_config.map_match_class_weight,
+                                  point_weight=focal_config.map_match_point_weight)
         self.confidence = confidence
         self.od_distance = od_distance
         self.map_distance = map_distance
@@ -96,13 +124,14 @@ class PerceptionMetrics:
         location = predicted.clone()
         location[query] = gt[target]
         location_sector = sectors(location)
-        loss = F.binary_cross_entropy_with_logits(logits, existence, reduction="none",
-                                                  pos_weight=logits.new_tensor(weight))
+        loss = (F.binary_cross_entropy_with_logits(logits, existence, reduction="none",
+                                                   pos_weight=logits.new_tensor(weight)) if self.focal is None
+                else sigmoid_focal_loss(logits, existence, *self.focal))
         for index, label in enumerate(("all", *SECTORS), start=-1):
             use = supervised if index == -1 else supervised & (location_sector == index)
             stats = self.stats[f"{task}/{region}/{label}"]
             stats["exist_loss"] += float(loss[use].sum())
-            stats["exist_queries"] += int(use.sum())
+            stats["exist_normalizer"] += int(use.sum() if self.focal is None else (use & existence.bool()).sum())
 
     def _record_od_scale_comparison(self, matching, centers, scale, gt):
         adjusted = calibrate_od_scale(centers, scale, self.od_scale_calibration, bounds=self.scale_bounds)
@@ -177,8 +206,8 @@ class PerceptionMetrics:
     @torch.no_grad()
     def update(self, features, targets, outputs):
         predictions = {key: value.detach().float().cpu() for key, value in outputs.items()
-                       if key != "bev_feature"}
-        targets = {key: value.cpu() for key, value in targets.items()}
+                       if key not in ("bev_feature", "bev_semantic_logits")}
+        targets = {key: value.cpu() for key, value in targets.items() if key != "bev_semantic_map"}
         # Image contents are unnecessary for projection; only their dimensions are used.
         features = {key: value.cpu() if key != "images" else value for key, value in features.items()}
         for region in ("full", "observable"):
@@ -192,12 +221,15 @@ class PerceptionMetrics:
                 compare_scales = observable and self.od_scale_calibration is not None
                 for i in range(len(mu)):
                     gt_boxes = targets["agent_states"][i, gt_keep[i]]
-                    query, target = match_od_boxes(logits[i], boxes[i], gt_boxes)
+                    query, target = match_od_boxes(logits[i], boxes[i], gt_boxes, **self.od_match)
                     supervised = coverage[i]
                     if observable:
                         unseen = targets["agent_labels"][i] & ~gt_keep[i]
-                        ignored = targets["agent_states"][i, unseen, :2]
-                        supervised = supervised & (torch.cdist(mu[i], ignored) > 2.).all(dim=1)
+                        ignored = targets["agent_states"][i, unseen]
+                        if self.focal is None:
+                            supervised = supervised & (torch.cdist(mu[i], ignored[:, :2]) > 2.).all(dim=1)
+                        else:
+                            supervised = od_background_mask(mu[i], gt_boxes, ignored)
                     gt = gt_boxes[:, :2]
                     raw_scale = predictions["od_center_scale"][i]
                     self._record_uncertainty(self.calibration, "od", region, mu[i, query], raw_scale[query], gt[target],
@@ -228,7 +260,8 @@ class PerceptionMetrics:
                     valid = mask[i].any(-1)
                     gt, point_mask = targets["road_boundary_points"][i, valid], mask[i, valid]
                     gt_centers = (gt * point_mask[..., None]).sum(1) / point_mask.sum(1, keepdim=True)
-                    query, target, ordered, ordered_mask = match_boundaries(mu[i], gt, point_mask)
+                    query, target, ordered, ordered_mask = match_boundaries(
+                        mu[i], gt, point_mask, logits=logits[i], **self.map_match)
                     self._record_uncertainty(self.calibration, "map", region, mu[i, query],
                                              predictions["road_boundary_scale"][i, query], ordered, ordered_mask)
                     supervised = coverage[i].any(-1)
@@ -265,8 +298,8 @@ class PerceptionMetrics:
                 precision, recall = p or 0., r or 0.
                 f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.
             row = dict(precision=p, recall=r, f1=f1, predicted=int(stats["pred"]), gt=int(stats["gt"]),
-                       existence_loss=stats["exist_loss"] / stats["exist_queries"]
-                       if stats["exist_queries"] else None)
+                       existence_loss=(stats["exist_loss"] / max(stats["exist_normalizer"], 1)
+                                       if self.focal is not None or stats["exist_normalizer"] else None))
             row.update(self._uncertainty_report(stats))
             row["ungated_calibration"] = self._uncertainty_report(self.calibration[label])
             result[label] = row

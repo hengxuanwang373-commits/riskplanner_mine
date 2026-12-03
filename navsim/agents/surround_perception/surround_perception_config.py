@@ -23,9 +23,19 @@ class SurroundPerceptionConfig:
     num_decoder_layers: int = 2
     use_bev_semantic: bool = True
     bev_semantic_weight: float = 1.0
+    bev_semantic_dice_weight: float = 0.0
     bev_semantic_frame = (256, 256)
     bev_semantic_classes = MeanfuserConfig.bev_semantic_classes
     num_bev_classes = MeanfuserConfig.num_bev_classes
+    use_focal_existence: bool = False
+    focal_alpha: float = 0.25
+    focal_gamma: float = 2.0
+    focal_loss_weight: float = 1.0
+    od_match_class_weight: float = 2.0
+    od_match_center_weight: float = 0.25
+    map_match_class_weight: float = 2.0
+    map_match_point_weight: float = 0.5
+    map_dir_loss_weight: float = 0.0
     od_num_queries: int = 64
     num_bounding_boxes: int = 64
     use_od_center_laplace: bool = True
@@ -48,6 +58,7 @@ class SurroundPerceptionConfig:
     min_lr: float = 1e-5
     lr_warmup_epochs: int = 2
     nll_warmup: bool = True
+    nll_warmup_epochs: int = 2
     od_center_nll_weight: float = 1.0
     road_boundary_nll_loss_weight: float = 1.0
     weight_decay: float = 0.01
@@ -93,6 +104,16 @@ class SurroundPerceptionConfig:
             raise ValueError("num_decoder_layers must be positive")
         if not math.isfinite(self.bev_semantic_weight) or self.bev_semantic_weight < 0:
             raise ValueError("bev_semantic_weight must be finite and nonnegative")
+        if not (0 < self.focal_alpha < 1 and math.isfinite(self.focal_gamma) and self.focal_gamma >= 0):
+            raise ValueError("Focal requires 0 < alpha < 1 and finite nonnegative gamma")
+        for name in ("focal_loss_weight", "od_match_class_weight", "od_match_center_weight", "map_match_class_weight",
+                     "map_match_point_weight", "map_dir_loss_weight", "bev_semantic_dice_weight",
+                     "nll_warmup_epochs"):
+            weight = getattr(self, name)
+            if not math.isfinite(weight) or weight < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+        if (self.use_focal_existence or self.map_dir_loss_weight) and not self.map_use_meanfuser_settings:
+            raise ValueError("Focal and direction loss require the full-range Map supervision path")
         if not self.use_od_center_laplace or not 0 < self.num_bounding_boxes <= self.od_num_queries:
             raise ValueError("Surround OD requires center scales and enough queries for the target slots")
 

@@ -1,4 +1,5 @@
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -8,16 +9,16 @@ from navsim.agents.abstract_agent import AbstractAgent
 from navsim.agents.meanfuser.perception_training import WarmupCosLR, perception_parameter_groups
 from navsim.common.dataclasses import SensorConfig
 
-from .losses import perception_losses
+from .losses import foreground_dice_loss, perception_losses
 from .od_scale_calibration import calibrate_od_scale
 from .surround_perception_features import SurroundFeatureBuilder
 from .surround_perception_model import SurroundPerceptionModel
 from .surround_perception_targets import SurroundTargetBuilder
 
 
-def read_perception_checkpoint(path):
+def read_perception_checkpoint(path, *, mmap=False):
     path = Path(path)
-    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
     saved = checkpoint.get("config")
     if saved is None and path.parent.name == "checkpoints":
         config_path = path.parent.parent / "model_config.json"
@@ -31,10 +32,13 @@ def read_perception_checkpoint(path):
 
 
 class SurroundPerceptionAgent(AbstractAgent):
-    def __init__(self, config, checkpoint=None, *, initialize_image=True):
+    def __init__(self, config, checkpoint=None, *, initialize_image=True, legacy_bce_warm_start=False):
         super().__init__()
         self.config = config
         self.checkpoint = checkpoint
+        self.legacy_bce_warm_start = legacy_bce_warm_start
+        self.legacy_bias_shifts = {}
+        self._checkpoint_initialized = False
         self.model = SurroundPerceptionModel(config, initialize_image=initialize_image and checkpoint is None)
 
     def name(self):
@@ -47,11 +51,27 @@ class SurroundPerceptionAgent(AbstractAgent):
         return sensors
 
     def initialize(self):
-        if self.checkpoint is None:
+        if self.checkpoint is None or self._checkpoint_initialized:
             return
-        state, saved = read_perception_checkpoint(self.checkpoint)
+        state, saved = read_perception_checkpoint(self.checkpoint, mmap=self.legacy_bce_warm_start)
+        if self.legacy_bce_warm_start:
+            if not self.config.use_focal_existence or saved is None or saved.get("use_focal_existence", False):
+                raise ValueError("BCE bias correction requires a legacy BCE checkpoint and focal supervision")
+            if (saved.get("image_width"), saved.get("image_height")) != (320, 192):
+                raise ValueError("The legacy BCE initialization requires a 320x192 source checkpoint")
+            model_state = self.model.state_dict()
+            missing = sorted(model_state.keys() - state.keys())
+            unexpected = sorted(state.keys() - model_state.keys())
+            if missing or unexpected:
+                raise RuntimeError(f"Legacy checkpoint key mismatch: missing={missing}, unexpected={unexpected}")
+            for name in ("map_use_meanfuser_settings", "road_boundary_front_only", "min_scale", "max_scale"):
+                if getattr(self.config, name) != saved.get(name):
+                    raise ValueError(f"Checkpoint {name} differs from the perception configuration")
         if saved is not None:
-            for name in ("camera_names", "bev_bounds", "image_width", "image_height"):
+            fields = ("camera_names", "bev_bounds")
+            if not self.legacy_bce_warm_start:
+                fields += ("image_width", "image_height")
+            for name in fields:
                 current = getattr(self.config, name)
                 value = saved[name]
                 if (tuple(current) != tuple(value) if isinstance(current, (tuple, list)) else current != value):
@@ -62,6 +82,34 @@ class SurroundPerceptionAgent(AbstractAgent):
             if head is None:
                 state = {key: value for key, value in state.items() if not key.startswith(prefix)}
         self.model.load_state_dict(state, strict=True)
+        if self.legacy_bce_warm_start:
+            weights = (
+                ("od_exist_logits", self.model.od_head.exist, 4.0),
+                ("road_boundary_exist_logits", self.model.map_head.exist, saved["road_boundary_exist_pos_weight"]),
+            )
+            with torch.no_grad():
+                for key, layer, weight in weights:
+                    shift = math.log(weight)
+                    before = layer.bias.item()
+                    layer.bias.sub_(shift)
+                    self.legacy_bias_shifts[key] = shift
+                    print(f"{key}: bias {before:.6f} -> {layer.bias.item():.6f}", flush=True)
+            print(f"Loaded {len(state)}/{len(model_state)} model keys strictly from {self.checkpoint}; "
+                  "missing=0, unexpected=0", flush=True)
+        self._checkpoint_initialized = True
+
+    def existence_warm_start_stats(self, predictions):
+        report = {}
+        for key, shift in self.legacy_bias_shifts.items():
+            after = predictions[key].detach().float()
+            before = after + shift
+            report[key] = {
+                "mean_probability_before": before.sigmoid().mean().item(),
+                "mean_probability_after": after.sigmoid().mean().item(),
+                "predictions_per_frame_before": (before >= 0).sum(dim=-1).float().mean().item(),
+                "predictions_per_frame_after": (after >= 0).sum(dim=-1).float().mean().item(),
+            }
+        return report
 
     def forward(self, features, *, calibrate_od=True, predict_bev_semantic=None):
         outputs = self.model(features, predict_bev_semantic=predict_bev_semantic)
@@ -90,11 +138,33 @@ class SurroundPerceptionAgent(AbstractAgent):
             map_bce_positive_max_distance=config.road_boundary_bce_positive_max_distance if use_bce_gate else None,
             supervision_stats=supervision_stats, compare_map_bce_gate=compare_map_bce_gate,
             scale_anchor_weight=scale_anchor_weight, map_use_meanfuser_settings=config.map_use_meanfuser_settings,
+            focal=(config.focal_alpha, config.focal_gamma) if config.use_focal_existence else None,
+            od_match_weights=(config.od_match_class_weight, config.od_match_center_weight)
+            if config.use_focal_existence else (1.0, 1.0),
+            map_match_weights=(config.map_match_class_weight, config.map_match_point_weight),
+            with_map_direction=config.map_dir_loss_weight > 0,
         )
+        if config.use_focal_existence:
+            for name in ("od_exist_loss", "map_exist_loss"):
+                if name in losses:
+                    losses[name] = config.focal_loss_weight * losses[name]
         if "bev_semantic_logits" in predictions:
-            losses["bev_semantic_loss"] = F.cross_entropy(
-                predictions["bev_semantic_logits"], targets["bev_semantic_map"].long())
+            logits = predictions["bev_semantic_logits"]
+            labels = targets["bev_semantic_map"].long()
+            losses["bev_semantic_loss"] = F.cross_entropy(logits, labels)
+            if config.bev_semantic_dice_weight:
+                losses["bev_semantic_dice_loss"] = foreground_dice_loss(logits, labels)
         return losses
+
+    def objective_weights(self, nll_multiplier):
+        config = self.config
+        return {
+            "od_center_nll": nll_multiplier * config.od_center_nll_weight,
+            "map_point_nll": nll_multiplier * config.road_boundary_nll_loss_weight,
+            "bev_semantic_loss": config.bev_semantic_weight,
+            "bev_semantic_dice_loss": config.bev_semantic_dice_weight,
+            "map_dir_loss": config.map_dir_loss_weight,
+        }
 
     def get_optimizers(self, total_steps=None, steps_per_epoch=None):
         config = self.config

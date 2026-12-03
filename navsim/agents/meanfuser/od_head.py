@@ -7,6 +7,7 @@ from scipy.optimize import linear_sum_assignment
 from torch import nn
 from torch.nn import functional as F
 
+from navsim.agents.meanfuser.focal import focal_assignment_cost
 from navsim.agents.meanfuser.laplace import LaplaceScaleHead, reset_legacy_scale_head
 from navsim.agents.meanfuser.meanfuser_config import MeanfuserConfig
 from navsim.agents.meanfuser.utils import positioned_bev_tokens
@@ -87,13 +88,16 @@ class ODHead(nn.Module):
 
 @torch.no_grad()
 def match_od_boxes(
-    logits: torch.Tensor, boxes: torch.Tensor, gt: torch.Tensor
+    logits: torch.Tensor, boxes: torch.Tensor, gt: torch.Tensor, *,
+    focal=None, class_weight=1.0, center_weight=1.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Match valid GT using positive BCE cost plus center L1 distance in meters."""
+    """Match GT using the configured classification cost and center L1 in meters."""
     if not len(gt) or not len(boxes):
         empty = torch.empty(0, dtype=torch.long, device=boxes.device)
         return empty, empty
-    cost = F.softplus(-logits.float())[:, None] + torch.cdist(boxes[:, :2].float(), gt[:, :2].float(), p=1)
+    classification = F.softplus(-logits.float()) if focal is None else focal_assignment_cost(logits, *focal)
+    center = torch.cdist(boxes[:, :2].float(), gt[:, :2].float(), p=1)
+    cost = class_weight * classification[:, None] + center_weight * center
     query, target = linear_sum_assignment(cost.cpu().numpy())
     return torch.as_tensor(query, device=boxes.device), torch.as_tensor(target, device=boxes.device)
 
