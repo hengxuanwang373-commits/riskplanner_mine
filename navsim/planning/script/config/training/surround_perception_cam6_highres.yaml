@@ -1,0 +1,34 @@
+defaults:
+  - surround_perception
+  - _self_
+
+output_dir: test/surround_perception/cam6_highres_${now:%Y%m%d_%H%M%S}
+warm_start_checkpoint: ${oc.env:CAM6_EPOCH16_CHECKPOINT,logs/1202/20261202_100923_6cam_imagenet_bev_semantic_ddp4_b16_30e.IhNtb5/checkpoints/epoch16-step10795.ckpt}
+legacy_bce_warm_start: true
+save_every_epoch: true
+tensorboard: true
+
+model:
+  image_width: 480
+  image_height: 288
+  use_focal_existence: true
+  focal_alpha: 0.25
+  focal_gamma: 2.0
+  focal_loss_weight: 3.0
+  od_match_class_weight: 2.0
+  od_match_center_weight: 0.25
+  map_match_class_weight: 2.0
+  map_match_point_weight: 0.5
+  map_dir_loss_weight: 0.1
+  bev_semantic_dice_weight: 0.5
+  nll_warmup_epochs: 1
+  lr: 1e-4
+  image_lr: 5e-5
+  scale_lr: 5e-5
+  min_lr: 5e-6
+  lr_warmup_epochs: 1
+  weight_decay: 1e-2
+  scale_weight_decay: 1e-2
+
+trainer:
+  max_epochs: 15

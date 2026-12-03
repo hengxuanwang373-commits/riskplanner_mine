@@ -5,6 +5,7 @@ from scipy.optimize import linear_sum_assignment
 from torch import nn
 from torch.nn import functional as F
 
+from navsim.agents.meanfuser.focal import focal_assignment_cost, normalized_focal_loss
 from navsim.agents.meanfuser.laplace import LaplaceScaleHead, reset_legacy_scale_head
 from navsim.agents.meanfuser.meanfuser_config import MeanfuserConfig
 from navsim.agents.meanfuser.utils import positioned_bev_tokens
@@ -98,16 +99,22 @@ class VectorMapHead(nn.Module):
 
 
 @torch.no_grad()
-def match_road_boundaries(mu: torch.Tensor, gt: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def match_road_boundaries(
+    mu: torch.Tensor, gt: torch.Tensor, *, logits=None, focal=None, class_weight=2.0, point_weight=1.0,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return matched query indices, GT indices, and GT points in matched orientation."""
     if gt.shape[0] == 0 or mu.shape[0] == 0:
         empty = torch.empty(0, dtype=torch.long, device=mu.device)
         return empty, empty, gt[:0]
 
     reversed_gt = gt.flip(1)
-    forward_cost = (mu[:, None] - gt).norm(dim=-1).mean(dim=-1)
-    reverse_cost = (mu[:, None] - reversed_gt).norm(dim=-1).mean(dim=-1)
-    query, target = linear_sum_assignment(torch.minimum(forward_cost, reverse_cost).cpu().numpy())
+    p = 2 if focal is None else 1
+    forward_cost = (mu[:, None] - gt).norm(p=p, dim=-1).mean(dim=-1)
+    reverse_cost = (mu[:, None] - reversed_gt).norm(p=p, dim=-1).mean(dim=-1)
+    cost = point_weight * torch.minimum(forward_cost, reverse_cost)
+    if focal is not None:
+        cost = cost + class_weight * focal_assignment_cost(logits, *focal)[:, None]
+    query, target = linear_sum_assignment(cost.cpu().numpy())
     query = torch.as_tensor(query, device=mu.device)
     target = torch.as_tensor(target, device=mu.device)
     reverse = reverse_cost[query, target] < forward_cost[query, target]
@@ -115,9 +122,19 @@ def match_road_boundaries(mu: torch.Tensor, gt: torch.Tensor) -> Tuple[torch.Ten
     return query, target, ordered_gt
 
 
+def map_direction_loss(locations, gt, eps=1e-3):
+    """Compare oriented adjacent segments, omitting segments shorter than eps meters."""
+    predicted = locations.diff(dim=-2)
+    target = gt.diff(dim=-2)
+    valid = (predicted.norm(dim=-1) >= eps) & (target.norm(dim=-1) >= eps)
+    error = 1.0 - F.cosine_similarity(predicted, target, dim=-1, eps=eps).clamp(-1.0, 1.0)
+    return error.masked_fill(~valid, 0.0).sum() / valid.sum().clamp_min(1)
+
+
 def road_boundary_losses(
-    predictions: Dict[str, torch.Tensor], targets: Dict[str, torch.Tensor], positive_weight: float = 2.0
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    predictions: Dict[str, torch.Tensor], targets: Dict[str, torch.Tensor], positive_weight: float = 2.0,
+    *, focal=None, class_weight=2.0, point_weight=1.0, with_direction=False,
+) -> Tuple[torch.Tensor, ...]:
     logits = predictions["road_boundary_exist_logits"].float()
     mu = predictions["road_boundary_mu"].float()
     scale = predictions["road_boundary_scale"].float()
@@ -126,15 +143,21 @@ def road_boundary_losses(
     existence = torch.zeros_like(logits)
     matched_mu, matched_scale, matched_gt = [], [], []
     for i in range(logits.shape[0]):
-        query, _, ordered_gt = match_road_boundaries(mu[i], points[i, valid_mask[i]])
+        query, _, ordered_gt = match_road_boundaries(
+            mu[i], points[i, valid_mask[i]], logits=logits[i], focal=focal,
+            class_weight=class_weight, point_weight=point_weight,
+        )
         existence[i, query] = 1
         matched_mu.append(mu[i, query])
         matched_scale.append(scale[i, query])
         matched_gt.append(ordered_gt)
 
-    exist_loss = F.binary_cross_entropy_with_logits(
-        logits, existence, pos_weight=logits.new_tensor(positive_weight)
-    )
+    if focal is None:
+        exist_loss = F.binary_cross_entropy_with_logits(
+            logits, existence, pos_weight=logits.new_tensor(positive_weight)
+        )
+    else:
+        exist_loss = normalized_focal_loss(logits, existence, torch.ones_like(logits, dtype=torch.bool), *focal)
     locations = torch.cat(matched_mu)
     scales = torch.cat(matched_scale)
     gt = torch.cat(matched_gt)
@@ -143,5 +166,6 @@ def road_boundary_losses(
         nll = -torch.distributions.Laplace(locations.detach(), scales).log_prob(gt).mean()
     else:
         l1 = locations.sum() * 0.0
-        nll = locations.sum() * 0.0 + scales.sum() * 0.0
-    return exist_loss, l1, nll
+        nll = scales.sum() * 0.0
+    losses = (exist_loss, l1, nll)
+    return (*losses, map_direction_loss(locations, gt)) if with_direction else losses

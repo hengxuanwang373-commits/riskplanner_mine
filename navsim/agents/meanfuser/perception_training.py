@@ -3,8 +3,8 @@ import math
 from torch.optim.lr_scheduler import LRScheduler
 
 
-def nll_warmup_multiplier(enabled: bool, epoch_progress: float) -> float:
-    return min(1.0, max(0.0, epoch_progress - 2.0)) if enabled else 1.0
+def nll_warmup_multiplier(enabled: bool, epoch_progress: float, warmup_epochs: int = 2) -> float:
+    return min(1.0, max(0.0, epoch_progress - warmup_epochs)) if enabled else 1.0
 
 
 class WarmupCosLR(LRScheduler):

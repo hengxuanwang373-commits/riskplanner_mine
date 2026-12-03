@@ -29,8 +29,10 @@ class GeometricFusion(nn.Module):
         size = pixels.new_tensor((width, height))
         # ResNet's symmetric padding keeps the first feature center at input pixel zero.
         grid = 2 * (pixels / stride + .5) / size - 1
-        sampled = F.grid_sample(image, grid.flatten(0, 1).to(image.dtype),
-                                padding_mode="border", align_corners=False)
+        # Keep projected coordinates in FP32 under BF16 mixed precision.
+        with torch.autocast(device_type=image.device.type, enabled=False):
+            sampled = F.grid_sample(image.float(), grid.flatten(0, 1),
+                                    padding_mode="border", align_corners=False).to(image.dtype)
         sampled = sampled.reshape(batch, cameras, -1, cells, heights).permute(0, 3, 1, 4, 2)
         tokens = (sampled + embedding.to(sampled.dtype)).flatten(2, 3).flatten(0, 1)
         mask = valid.permute(0, 2, 1, 3).flatten(2).flatten(0, 1)
