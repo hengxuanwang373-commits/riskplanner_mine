@@ -1,0 +1,112 @@
+# Frozen CAM6 perception with trainable Gaussian risk and READ planning.
+defaults:
+- override hydra/job_logging: disabled
+- override hydra/hydra_logging: disabled
+- _self_
+hydra:
+  run:
+    dir: logs/1205/runtime/hydra
+  output_subdir: null
+  job:
+    chdir: false
+dataset_root: ${oc.env:OPENSCENE_DATA_ROOT}
+split: mini
+mode: train
+output_dir: logs/1205/gaussian_risk_field_${now:%Y%m%d_%H%M%S}
+checkpoint: null
+resume_checkpoint: null
+seed: 123
+train_logs: null
+val_logs: null
+train_limit: null
+val_limit: null
+frame_stride: 1
+readable_only: false
+batch_size: 4
+num_workers: 4
+risk:
+  perception_checkpoint: logs/1203/heatmap_od/20261203_170026_cam6_ddp4_10e_rerun.5nzlP5/checkpoints/epoch05-step3810.ckpt
+  calibration_json: ${oc.env:GRF_CALIBRATION_JSON,null}
+  platt_a: 1.0
+  platt_b: 0.0
+  laplace_alpha: 1.0
+  laplace_alpha_le_15m: null
+  laplace_alpha_gt_15m: null
+  use_distance_bin_scale: true
+  nms_radius_m: 1.5
+  calibration_overrides: null
+  min_od_prob: 0.05
+  min_od_scale: 0.3
+  max_od_scale: 10.0
+  bev_bounds:
+  - -32.0
+  - -32.0
+  - 32.0
+  - 32.0
+  risk_grid_shape:
+  - 128
+  - 128
+  horizon_steps: 8
+  dt: 0.5
+  future_timestamp_tolerance_s: 0.2
+  require_full_horizon: true
+  max_future_agents: 128
+  body_lon_scale: 0.65
+  body_lat_scale: 0.65
+  safety_margin_m: 0.5
+  covariance_epsilon: 0.0001
+  uncertainty_var_weight: 1.0
+  static_sigmas_m:
+  - 0.5
+  - 1.25
+  - 2.5
+  static_sigma_weights:
+  - 0.5
+  - 0.3
+  - 0.2
+  static_barrier_weight: 1.25
+  vru_sigma_m: 0.75
+  d_model: 128
+  num_heads: 8
+  num_proposals: 8
+  refine_steps: 3
+  refine_step_size: 0.35
+  max_refine_shift_m: 2.5
+  refine_risk_weight: 1.0
+  refine_smooth_weight: 0.03
+  refine_trust_weight: 0.02
+  ego_circle_offsets_m:
+  - -1.1
+  - 0.0
+  - 1.1
+  ego_circle_radius_m: 1.0
+  match_radius_m: 2.0
+  safe_risk_threshold: 0.1
+  ranking_margin: 0.1
+  static_loss_weight: 1.0
+  dynamic_loss_weight: 2.0
+  motion_loss_weight: 0.5
+  sparsity_loss_weight: 0.5
+  demo_loss_weight: 0.2
+  ranking_loss_weight: 0.2
+  smooth_loss_weight: 0.05
+  traj_wta_loss_weight: 1.0
+  traj_refined_loss_weight: 1.0
+  mode_loss_weight: 0.2
+  lr: 0.0003
+  min_lr: 1.0e-05
+  weight_decay: 0.01
+  warmup_epochs: 1.0
+trainer:
+  accelerator: gpu
+  devices: 4
+  strategy: ddp
+  precision: bf16-mixed
+  max_epochs: 20
+  check_val_every_n_epoch: 1
+  num_sanity_val_steps: 0
+  gradient_clip_val: 1.0
+  log_every_n_steps: 10
+  inference_mode: false
+  limit_train_batches: 1.0
+  limit_val_batches: 1.0

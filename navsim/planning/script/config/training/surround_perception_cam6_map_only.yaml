@@ -1,0 +1,25 @@
+defaults:
+  - surround_perception_cam6_heatmap_od
+  - _self_
+
+output_dir: logs/map_only/${now:%Y%m%d_%H%M%S}
+warm_start_checkpoint: ${oc.env:CAM6_MAP_ONLY_BASE_CHECKPOINT,logs/heatmap_od/20261203_170026_cam6_ddp4_10e_rerun.5nzlP5/checkpoints/epoch05-step3810.ckpt}
+staged_heatmap_finetune: false
+
+# Per rank. Four ranks with no accumulation give a global batch of 64.
+batch_size: 16
+
+model:
+  map_only: true
+  map_embed_dim: 128
+  map_boundary_heatmap_weight: 1.0
+  lr: 2e-4
+  scale_lr: 5e-5
+  min_lr: 5e-6
+  lr_warmup_epochs: 0.5
+  weight_decay: 1e-2
+  scale_weight_decay: 1e-2
+
+trainer:
+  strategy: ddp
+  max_epochs: 15
