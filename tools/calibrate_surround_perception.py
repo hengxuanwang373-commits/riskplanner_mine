@@ -2,11 +2,13 @@
 
 from argparse import ArgumentParser
 from dataclasses import dataclass, replace
+from datetime import datetime
 import json
 import math
 import os
 from pathlib import Path
 import sys
+import tempfile
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -23,23 +25,37 @@ MATCH_RADIUS_M = 2.
 def local_runtime(dataset_root):
     """Set cache and temp paths before importing PyTorch, SciPy or NAVSIM."""
     sys.dont_write_bytecode = True
-    path = REPO / "logs" / "1205" / "runtime"
-    for key, directory in {
-        "TMPDIR": "tmp", "TEMP": "tmp", "TMP": "tmp", "XDG_CACHE_HOME": "cache",
+    day_root = REPO / "logs" / os.environ.get("RISKPLANNER_LOG_DATE", datetime.now().strftime("%m%d"))
+    short_tmp = day_root / "tmp"
+    if len(str(short_tmp)) >= 60 or REPO / "logs" not in short_tmp.resolve().parents:
+        raise ValueError("TMPDIR must be inside the repository logs and shorter than 60 characters")
+    runtime = day_root / "rt" / "calibration"
+    paths = {key: runtime / directory for key, directory in {
+        "XDG_CACHE_HOME": "cache",
         "XDG_CONFIG_HOME": "config", "XDG_STATE_HOME": "state", "XDG_DATA_HOME": "data",
+        "XDG_RUNTIME_DIR": "xdg-runtime",
         "TORCH_HOME": "cache/torch", "CUDA_CACHE_PATH": "cache/cuda", "HF_HOME": "cache/huggingface",
         "MPLCONFIGDIR": "matplotlib", "TRITON_CACHE_DIR": "cache/triton",
         "TORCHINDUCTOR_CACHE_DIR": "cache/torchinductor", "NUMBA_CACHE_DIR": "cache/numba",
         "PYTHONPYCACHEPREFIX": "pycache",
-    }.items():
-        directory = path / directory
-        directory.mkdir(parents=True, exist_ok=True)
+    }.items()}
+    paths.update(TMPDIR=short_tmp, TEMP=short_tmp, TMP=short_tmp)
+    for key, directory in paths.items():
+        if directory.resolve() != directory:
+            raise ValueError(f"Runtime path must resolve to {directory}")
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.environ[key] = str(directory)
+    tempfile.tempdir = str(short_tmp)
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     os.environ["OPENSCENE_DATA_ROOT"] = str(dataset_root)
-    os.environ.setdefault("NUPLAN_MAPS_ROOT", str(dataset_root / "maps"))
     os.environ.setdefault("NUPLAN_MAP_VERSION", "nuplan-maps-v1.0")
     os.environ["GDAL_PAM_ENABLED"] = "NO"
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+
+    from navsim.agents.riskplanner.cache_builder import _configure_maps
+
+    _configure_maps(dataset_root)
 
 
 def fit_temperature(logits, labels):
@@ -447,7 +463,7 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--dataset-root", type=Path, default=Path(os.environ.get("OPENSCENE_DATA_ROOT",
                                                                               REPO.parent / "dataset")))
-    parser.add_argument("--split", default="mini")
+    parser.add_argument("--split", choices=("mini", "full_trainval", "trainval"), default="mini")
     parser.add_argument("--val-log", action="append", help="Explicit validation log name, repeatable")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -458,15 +474,13 @@ def main():
     parser.add_argument("--num-workers", type=int, default=4)
     args = parser.parse_args()
     output_path = args.output.resolve()
-    if REPO not in output_path.parents:
-        parser.error("--output must be inside the Riskplanner repository")
+    if REPO / "logs" not in output_path.parents:
+        parser.error("--output must be inside the repository logs directory")
     if min(args.batch_size, args.ece_bins, args.limit or 1) <= 0 or args.limit == 0:
         parser.error("Batch size, limit and number of ECE bins must be positive")
     if args.num_workers < 0 or not math.isfinite(args.nms_radius):
         parser.error("Worker count must be nonnegative and NMS radius must be finite")
     local_runtime(args.dataset_root.resolve())
-    if str(REPO) not in sys.path:
-        sys.path.insert(0, str(REPO))
 
     import torch
     from torch.utils.data import DataLoader
@@ -477,7 +491,6 @@ def main():
         SurroundPerceptionAgent, read_perception_checkpoint,
     )
     from navsim.agents.surround_perception.surround_perception_config import SurroundPerceptionConfig
-    from navsim.planning.script.run_surround_perception import log_splits
 
     torch.set_num_threads(1)
     torch.set_float32_matmul_precision("high")
@@ -490,13 +503,22 @@ def main():
     del state
     device = torch.device(args.device)
     model.to(device).eval().requires_grad_(False)
-    log_root = args.dataset_root / "navsim_logs" / args.split
+    readable_only = args.split in ("full_trainval", "trainval")
+    data_subset = "trainval" if readable_only else args.split
+    log_root = args.dataset_root / "navsim_logs" / data_subset
     if args.val_log:
         paths = [log_root / f"{name.removesuffix('.pkl')}.pkl" for name in args.val_log]
+    elif readable_only:
+        from navsim.agents.riskplanner.cache_builder import full_trainval_log_splits
+
+        _, paths = full_trainval_log_splits(args.dataset_root)
     else:
+        from navsim.planning.script.run_surround_perception import log_splits
+
         _, paths = log_splits(log_root, None, None)
     target_config = config if config.use_bev_semantic else replace(config, use_bev_semantic=True)
-    dataset = SurroundDataset(paths, args.dataset_root / "sensor_blobs" / args.split, target_config, limit=args.limit)
+    dataset = SurroundDataset(paths, args.dataset_root / "sensor_blobs" / data_subset, target_config,
+                              limit=args.limit, readable_only=readable_only)
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
     metadata = [FrameMetadata.from_frame(frame) for frame in dataset.frames]
     od, road = Samples(), Samples()

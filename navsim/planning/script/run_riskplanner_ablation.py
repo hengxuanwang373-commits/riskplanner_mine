@@ -243,6 +243,8 @@ def main():
     parser.add_argument("--variant", required=True, choices=("M0", "M1", "M2", "M3"))
     parser.add_argument("--cache-dir", type=Path, default=RUN_ROOT / "frozen_epoch05_trainval_cache")
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--perception-checkpoint", type=Path)
+    parser.add_argument("--calibration-json", type=Path)
     parser.add_argument("--epochs", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=16, help="Batch size per GPU")
     parser.add_argument("--num-workers", type=int, default=6)
@@ -252,7 +254,10 @@ def main():
     args = parser.parse_args()
     if min(args.epochs, args.batch_size, args.lr) <= 0 or args.num_workers < 0:
         parser.error("Epochs, batch size and learning rate must be positive, and workers nonnegative")
-    config = RiskPlannerConfig.for_variant(args.variant, lr=args.lr)
+    overrides = {name: str(value) for name, value in (
+        ("perception_checkpoint", args.perception_checkpoint), ("calibration_json", args.calibration_json),
+    ) if value is not None}
+    config = RiskPlannerConfig.for_variant(args.variant, lr=args.lr, **overrides)
     output = (args.output_dir or RUN_ROOT / "ablation_full_m3_m0" / args.variant).resolve()
     if LOGS_ROOT.resolve() not in output.parents:
         parser.error(f"--output-dir must be inside {LOGS_ROOT}")

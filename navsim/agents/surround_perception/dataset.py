@@ -34,10 +34,7 @@ class SurroundDataset(Dataset):
             with path.open("rb") as stream:
                 frames = pickle.load(stream)
             for frame in frames[::stride]:
-                if readable_only and not all(
-                    (self.sensor_path / frame["cams"][name.upper()]["data_path"]).is_file()
-                    for name in config.camera_names
-                ):
+                if readable_only and not self._has_camera_files(frame, config.camera_names):
                     self.skipped_missing += 1
                     continue
                 self.frames.append(frame)
@@ -47,6 +44,15 @@ class SurroundDataset(Dataset):
                 break
         if not self.frames:
             raise ValueError("No perception frames. Check the selected logs and sensor paths.")
+
+    def _has_camera_files(self, frame, names):
+        cameras = frame.get("cams") or {}
+        for name in names:
+            camera = cameras.get(name.upper()) or {}
+            data_path = camera.get("data_path")
+            if not data_path or not (self.sensor_path / data_path).is_file():
+                return False
+        return True
 
     def __len__(self):
         return len(self.frames)

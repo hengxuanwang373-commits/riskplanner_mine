@@ -79,6 +79,14 @@ class SurroundTargetBuilder(AbstractTargetBuilder):
         counts = torch.tensor([len(states), int(od_visible.sum()), len(points),
                                int(map_visible.any(dim=-1).sum())])
         if enforce_capacity:
+            if len(states) > config.num_bounding_boxes:
+                distance = torch.hypot(states[:, 0], states[:, 1])
+                keep = torch.argsort(distance, stable=True)[:config.num_bounding_boxes]
+                states, od_visible = states[keep], od_visible[keep]
+            if len(points) > config.road_boundary_max_instances:
+                distance = points.norm(dim=-1).amin(dim=-1)
+                keep = torch.argsort(distance, stable=True)[:config.road_boundary_max_instances]
+                points, map_visible = points[keep], map_visible[keep]
             states, od_visible, od_valid = self._pad(states, od_visible, config.num_bounding_boxes, "OD")
             points, map_visible, map_valid = self._pad(
                 points, map_visible, config.road_boundary_max_instances, "Map"

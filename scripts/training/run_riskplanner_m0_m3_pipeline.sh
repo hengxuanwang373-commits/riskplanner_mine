@@ -26,6 +26,8 @@ CACHE_BATCH_SIZE="${CACHE_BATCH_SIZE:-16}"
 CACHE_WORKERS="${CACHE_WORKERS:-5}"
 PDMS_SPLITS="${PDMS_SPLITS:-navtest_12146}"
 EVAL_CHECKPOINT="${EVAL_CHECKPOINT:-best}"
+PERCEPTION_CHECKPOINT="${PERCEPTION_CHECKPOINT:-}"
+CALIBRATION_JSON="${CALIBRATION_JSON:-}"
 
 case "$DATASET_MODE" in
     full_trainval|mini_trainval) ;;
@@ -75,7 +77,14 @@ for split in "${pdms_splits[@]}"; do
         *) echo "Unknown PDMS split $split." >&2; exit 2 ;;
     esac
 done
-train_flags=()
+perception_flags=()
+if [[ -n "$PERCEPTION_CHECKPOINT" ]]; then
+    perception_flags+=(--perception-checkpoint "$PERCEPTION_CHECKPOINT")
+fi
+train_flags=("${perception_flags[@]}")
+if [[ -n "$CALIBRATION_JSON" ]]; then
+    train_flags+=(--calibration-json "$CALIBRATION_JSON")
+fi
 if [[ "$DATASET_MODE" == full_trainval ]]; then
     train_flags+=(--require-full-trainval)
 fi
@@ -111,7 +120,7 @@ python_bin=/root/miniconda3/envs/riskplanner/bin/python
 for mode in "${cache_modes[@]}"; do
     "$python_bin" -B -m navsim.agents.riskplanner.cache_builder \
         --cache-dir "$cache_dir" --mode "$mode" --gpus "$GPUS" \
-        --batch-size "$CACHE_BATCH_SIZE" --num-workers "$CACHE_WORKERS"
+        --batch-size "$CACHE_BATCH_SIZE" --num-workers "$CACHE_WORKERS" "${perception_flags[@]}"
 done
 
 checkpoints=()
@@ -145,4 +154,4 @@ done
 
 "$python_bin" -B tools/run_riskplanner_ablation_pdms.py \
     --checkpoints "${checkpoints[@]}" --split "${pdms_splits[@]}" --gpus "$GPUS" --batch-size 32 --cpu-workers 32 \
-    --cache-dir "$cache_dir" --output-dir "$output_dir/pdms_$EVAL_CHECKPOINT"
+    --cache-dir "$cache_dir" --output-dir "$output_dir/pdms_$EVAL_CHECKPOINT" "${perception_flags[@]}"

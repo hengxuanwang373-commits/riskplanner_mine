@@ -1,5 +1,6 @@
 """Train and validate independent current-frame surround perception."""
 
+import csv
 from dataclasses import asdict, replace
 import json
 import math
@@ -18,7 +19,8 @@ from torch.utils.data import DataLoader
 from navsim.agents.meanfuser.perception_training import nll_warmup_multiplier
 from navsim.agents.surround_perception.dataset import ScaleReferenceDataset, SurroundDataset
 from navsim.agents.surround_perception.heatmap_training import (
-    THRESHOLDS, apply_training_stage, od_nll_multiplier, planning_counts, staged_optimizer,
+    THRESHOLDS, apply_training_stage, joint_heatmap_optimizer, od_nll_multiplier, planning_counts,
+    staged_optimizer,
 )
 from navsim.agents.surround_perception.metrics import PerceptionMetrics, od_detection_counts
 from navsim.agents.surround_perception.surround_perception_agent import (
@@ -136,6 +138,8 @@ class PerceptionTraining(pl.LightningModule):
         self.od_counts = torch.zeros(4, dtype=torch.long, device=self.device)
         self.bev_overlap = torch.zeros(2, 2, dtype=torch.long, device=self.device)
         config = self.agent.config
+        if config.use_heatmap_od:
+            self.planning = torch.zeros((len(THRESHOLDS), 5), dtype=torch.long, device=self.device)
         self.metrics = PerceptionMetrics(map_positive_weight=config.road_boundary_exist_pos_weight,
                                          od_scale_calibration=config.od_scale_calibration,
                                          scale_bounds=(config.min_scale, config.max_scale),
@@ -147,6 +151,8 @@ class PerceptionTraining(pl.LightningModule):
         self.metrics.update(*batch, outputs)
         if "od_boxes" in outputs and self.agent.config.use_focal_existence:
             self.od_counts += self.od_counts.new_tensor(od_detection_counts(batch[1], outputs))
+        if self.agent.config.use_heatmap_od:
+            self.planning += planning_counts(batch[1], outputs, self.agent.config).to(self.device)
         if "bev_semantic_logits" in outputs:
             prediction = outputs["bev_semantic_logits"].argmax(dim=1)
             target = batch[1]["bev_semantic_map"]
@@ -181,6 +187,18 @@ class PerceptionTraining(pl.LightningModule):
                 "val/od_recall": matched / gt.clamp_min(1),
                 "val/od_f1": 2 * matched / (predicted + gt).clamp_min(1),
             })
+        if self.agent.config.use_heatmap_od:
+            counts = self.trainer.strategy.reduce(self.planning, reduce_op="sum")
+            metrics = {}
+            for threshold, (frames, predicted, gt, matched, fp) in zip(THRESHOLDS, counts):
+                suffix = f"{round(threshold * 100):03}"
+                metrics.update({
+                    f"val/od_corridor_precision_{suffix}": matched / predicted.clamp_min(1),
+                    f"val/od_corridor_recall_{suffix}": matched / gt.clamp_min(1),
+                    f"val/od_corridor_f1_{suffix}": 2 * matched / (predicted + gt).clamp_min(1),
+                    f"val/od_road_fp_per_frame_{suffix}": fp / frames.clamp_min(1),
+                })
+            self.log_dict(metrics)
         collections = (self.metrics.stats, self.metrics.calibration, self.metrics.od_scale_comparison,
                        self.metrics.map_geometry_counts, self.metrics.map_ap_counts)
         ranks = self._gather_objects([{key: dict(value) for key, value in stats.items()} for stats in collections])
@@ -279,29 +297,46 @@ class HeatmapPerceptionTraining(PerceptionTraining):
     def on_train_start(self):
         self._stage_reported_epoch = None
 
-    def on_validation_epoch_start(self):
-        super().on_validation_epoch_start()
-        self.planning = torch.zeros((len(THRESHOLDS), 5), dtype=torch.long, device=self.device)
 
-    def validation_step(self, batch, batch_idx):
-        outputs = super().validation_step(batch, batch_idx)
-        self.planning += planning_counts(batch[1], outputs, self.agent.config).to(self.device)
+class JointHeatmapPerceptionTraining(PerceptionTraining):
+    SUMMARY_METRICS = (
+        "val/od_f1", "val/od_corridor_f1_040", "val/od_corridor_f1_050",
+        "val/od_road_fp_per_frame_040", "val/od_road_fp_per_frame_050",
+        "val/od_center_l1", "val/od_center_nll",
+        "val/bev_foreground_miou", "val/bev_vehicle_iou", "val/bev_road_iou",
+    )
 
-    def on_validation_epoch_end(self):
-        super().on_validation_epoch_end()
-        if self.trainer.sanity_checking:
+    def configure_optimizers(self):
+        total = self.trainer.estimated_stepping_batches
+        steps = math.ceil(self.trainer.num_training_batches / self.trainer.accumulate_grad_batches)
+        return joint_heatmap_optimizer(self.agent.model, steps, total, self.agent.config)
+
+    def on_validation_end(self):
+        if self.trainer.sanity_checking or not self.trainer.is_global_zero:
             return
-        counts = self.trainer.strategy.reduce(self.planning, reduce_op="sum")
-        metrics = {}
-        for threshold, (frames, predicted, gt, matched, fp) in zip(THRESHOLDS, counts):
-            suffix = f"{round(threshold * 100):03}"
-            metrics.update({
-                f"val/od_corridor_precision_{suffix}": matched / predicted.clamp_min(1),
-                f"val/od_corridor_recall_{suffix}": matched / gt.clamp_min(1),
-                f"val/od_corridor_f1_{suffix}": 2 * matched / (predicted + gt).clamp_min(1),
-                f"val/od_road_fp_per_frame_{suffix}": fp / frames.clamp_min(1),
-            })
-        self.log_dict(metrics)
+        # Lightning has already finalized the synchronized epoch metrics.
+        metrics = self.trainer.callback_metrics
+        csv_path = self.output / "epoch_summary.csv"
+        columns = ("epoch", "step", *self.SUMMARY_METRICS)
+        row = (self.current_epoch, self.global_step, *(float(metrics[name]) for name in self.SUMMARY_METRICS))
+        with csv_path.open("a", newline="") as stream:
+            writer = csv.writer(stream)
+            if stream.tell() == 0:
+                writer.writerow(columns)
+            writer.writerow(row)
+
+        with csv_path.open(newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        labels = [name.removeprefix("val/") for name in columns]
+        table = ["| " + " | ".join(labels) + " |", "| " + " | ".join(["---:"] * len(columns)) + " |"]
+        for entry in rows:
+            values = [entry["epoch"], entry["step"], *(f"{float(entry[name]):.6f}" for name in self.SUMMARY_METRICS)]
+            table.append("| " + " | ".join(values) + " |")
+        (self.output / "epoch_summary.md").write_text(
+            "# Perception validation by epoch\n\n"
+            "Match the zero-based epoch and step to `checkpoints/epoch{epoch:02d}-step{step}.ckpt`.\n\n"
+            + "\n".join(table) + "\n"
+        )
 
 
 def log_splits(log_root, train_names, val_names):
@@ -324,6 +359,8 @@ def main(cfg):
     pl.seed_everything(cfg.seed, workers=True)
     torch.set_float32_matmul_precision("high")
     root = Path(cfg.dataset_root)
+    trainval = cfg.split in ("trainval", "full_trainval")
+    data_subset = "trainval" if trainval else cfg.split
     output = Path(cfg.output_dir)
     staged = cfg.get("staged_heatmap_finetune", False)
     if staged:
@@ -360,13 +397,20 @@ def main(cfg):
     if cfg.mode == "train" and config.scale_anchor_weight and not reference_dir:
         raise ValueError("Set scale_reference_dir to train with scale_anchor_weight")
     anchor_weight = config.scale_anchor_weight if reference_dir else 0.
-    log_root = root / "navsim_logs" / cfg.split
+    log_root = root / "navsim_logs" / data_subset
+    default_trainval_splits = None
+    if trainval:
+        from navsim.agents.riskplanner.cache_builder import _configure_maps, full_trainval_log_splits
+
+        _configure_maps(root)
+        if cfg.train_logs is None and cfg.val_logs is None:
+            default_trainval_splits = full_trainval_log_splits(root)
     if cfg.mode == "train":
-        train_logs, val_logs = log_splits(log_root, cfg.train_logs, cfg.val_logs)
+        train_logs, val_logs = default_trainval_splits or log_splits(log_root, cfg.train_logs, cfg.val_logs)
         splits = {"train": (train_logs, cfg.train_limit), "val": (val_logs, cfg.val_limit)}
     elif cfg.mode == "validate" and cfg.checkpoint:
         if cfg.val_logs is None:
-            _, val_logs = log_splits(log_root, None, None)
+            _, val_logs = default_trainval_splits or log_splits(log_root, None, None)
         else:
             val_logs = [log_root / f"{name}.pkl" for name in cfg.val_logs]
         splits = {"val": (val_logs, cfg.val_limit)}
@@ -375,9 +419,9 @@ def main(cfg):
 
     selected, loaders = {}, {}
     for stage, (paths, limit) in splits.items():
-        dataset = SurroundDataset(paths, root / "sensor_blobs" / cfg.split, config, limit=limit,
+        dataset = SurroundDataset(paths, root / "sensor_blobs" / data_subset, config, limit=limit,
                                   stride=cfg.frame_stride, cache=cfg.cache_in_memory,
-                                  readable_only=cfg.readable_only)
+                                  readable_only=trainval or cfg.readable_only)
         print(f"{stage}: {len(dataset)} current frames, {dataset.skipped_missing} skipped for missing images")
         selected[stage] = [dict(log=frame["log_name"], token=frame["token"]) for frame in dataset.frames]
         if anchor_weight:
@@ -398,7 +442,9 @@ def main(cfg):
     if cfg.get("tensorboard", False):
         loggers.append(TensorBoardLogger(str(output), name="tensorboard"))
     trainer = pl.Trainer(default_root_dir=output, logger=loggers, **trainer_args)
-    module_class = HeatmapPerceptionTraining if staged else PerceptionTraining
+    module_class = PerceptionTraining
+    if config.use_heatmap_od:
+        module_class = HeatmapPerceptionTraining if staged else JointHeatmapPerceptionTraining
     module = module_class(agent, output, scale_anchor_weight=anchor_weight)
     if cfg.mode == "train":
         trainer.fit(module, loaders["train"], loaders["val"], ckpt_path=cfg.resume_checkpoint)

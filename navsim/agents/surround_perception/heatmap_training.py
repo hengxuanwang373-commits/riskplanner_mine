@@ -1,4 +1,4 @@
-"""Optimizer groups and planning metrics for the 10-epoch heatmap OD fine-tune."""
+"""Optimizer groups and planning metrics for heatmap OD training."""
 
 import math
 
@@ -19,6 +19,16 @@ LR_GROUPS = (
     ("heatmap", "od_head.heatmap.", "lr", True),
     ("od_scale", "od_head.center_scale.", "scale_lr", True),
     ("od_head", "od_head.", "lr", True),
+)
+JOINT_LR_GROUPS = (
+    ("resnet34", "backbone.image_encoder.", "image_lr"),
+    ("fusion", "backbone.", "bev_finetune_lr"),
+    ("bev_encoder", "bev_encoder.", "bev_finetune_lr"),
+    ("od_scale", "od_head.center_scale.", "scale_lr"),
+    ("map_scale", "map_head.scale.", "scale_lr"),
+    ("od_head", "od_head.", "lr"),
+    ("semantic_head", "semantic_head.", "lr"),
+    ("map_head", "map_head.", "lr"),
 )
 THRESHOLDS = (.40, .50)
 
@@ -46,6 +56,43 @@ def staged_optimizer(model, steps_per_epoch, total_steps, config):
                      scheduled_lr(step, steps_per_epoch, total_steps, peak, early,
                                   early_peak=config.lr, min_lr=config.min_lr) / peak)
                     for peak, early in ((group["lr"], group["early"]) for group in groups.values())],
+    )
+    return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}
+
+
+def joint_heatmap_optimizer(model, steps_per_epoch, total_steps, config):
+    groups = {
+        name: {
+            "name": name, "params": [], "lr": getattr(config, lr),
+            "weight_decay": config.scale_weight_decay if lr == "scale_lr" else config.weight_decay,
+        }
+        for name, _, lr in JOINT_LR_GROUPS
+    }
+    for name, parameter in model.named_parameters():
+        # Match specialized submodules before their enclosing backbone or head.
+        group = next((group for group, prefix, _ in JOINT_LR_GROUPS if name.startswith(prefix)), None)
+        if group is None:
+            raise ValueError(f"No joint heatmap optimizer group for {name}")
+        groups[group]["params"].append(parameter)
+
+    assigned = [id(parameter) for group in groups.values() for parameter in group["params"]]
+    if len(assigned) != len(set(assigned)) or set(assigned) != {id(p) for p in model.parameters()}:
+        raise ValueError("Joint heatmap optimizer must assign every model parameter exactly once")
+    model.requires_grad_(True)
+    optimizer = torch.optim.AdamW(list(groups.values()))
+
+    warmup_steps = max(int(round(config.lr_warmup_epochs * steps_per_epoch)), 1)
+    decay_steps = max(total_steps - warmup_steps, 1)
+
+    def lr_factor(step, peak):
+        if step < warmup_steps:
+            return (step + 1) / warmup_steps
+        fraction = min((step - warmup_steps + 1) / decay_steps, 1.)
+        floor = min(config.min_lr, peak) / peak
+        return floor + (1 - floor) * (1 + math.cos(math.pi * fraction)) / 2
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer, [lambda step, peak=group["lr"]: lr_factor(step, peak) for group in groups.values()],
     )
     return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}
 

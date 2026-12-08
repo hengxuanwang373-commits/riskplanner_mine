@@ -1,0 +1,38 @@
+defaults:
+  - surround_perception_cam6_heatmap_od
+  - _self_
+
+split: full_trainval
+readable_only: true
+output_dir: logs/1207/perception_full_trainval_8e
+warm_start_checkpoint: logs/1203/heatmap_od/20261203_170026_cam6_ddp4_10e_rerun.5nzlP5/checkpoints/epoch05-step3810.ckpt
+legacy_bce_warm_start: false
+staged_heatmap_finetune: false
+save_every_epoch: true
+batch_size: 16
+num_workers: 4
+
+model:
+  use_heatmap_od: true
+  od_decoder_dropout: 0.15
+  od_match_class_weight: 2.0
+  od_match_center_weight: 0.40
+  od_heatmap_loss_weight: 1.0
+  od_corridor: [-10.0, 32.0, 12.0]
+  corridor_pos_weight: 1.75
+  drivable_fp_weight: 1.75
+  nll_warmup: false
+  lr: 1.0e-4
+  image_lr: 2.0e-5
+  bev_finetune_lr: 4.0e-5
+  scale_lr: 4.0e-5
+  min_lr: 5.0e-6
+  lr_warmup_epochs: 1
+
+trainer:
+  accelerator: gpu
+  devices: 8
+  strategy: ddp
+  precision: bf16-mixed
+  max_epochs: 8
+  num_sanity_val_steps: 0

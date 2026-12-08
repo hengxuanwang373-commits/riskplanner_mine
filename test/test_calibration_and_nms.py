@@ -2,7 +2,10 @@ import json
 import math
 import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
+from unittest.mock import Mock, sentinel
 
 import numpy as np
 import pytest
@@ -18,6 +21,7 @@ from navsim.agents.surround_perception.od_postprocess import (
     postprocess_od_predictions,
 )
 from navsim.agents.surround_perception.surround_perception_config import SurroundPerceptionConfig
+from tools import calibrate_surround_perception as calibration
 from tools.calibrate_surround_perception import (
     REPO,
     FrameMetadata,
@@ -314,22 +318,123 @@ def test_map_collection_keeps_frame_identity_and_visible_reversed_points():
 
 
 def test_runtime_paths_are_confined_to_workspace(monkeypatch):
-    for name in (
-        "TMPDIR", "TEMP", "TMP", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME",
-        "MPLCONFIGDIR", "TORCH_HOME", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX", "OPENSCENE_DATA_ROOT",
-        "NUPLAN_MAPS_ROOT", "NUPLAN_MAP_VERSION", "GDAL_PAM_ENABLED", "CUDA_CACHE_PATH", "HF_HOME",
-        "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "NUMBA_CACHE_DIR",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(sys, "dont_write_bytecode", sys.dont_write_bytecode)
-    local_runtime(REPO.parent / "dataset")
-    runtime = (REPO / "logs" / "1205" / "runtime").resolve()
-    for name in (
-        "TMPDIR", "TEMP", "TMP", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME",
+    from navsim.agents.riskplanner import cache_builder
+
+    temp_vars = ("TMPDIR", "TEMP", "TMP")
+    runtime_vars = (
+        "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
         "MPLCONFIGDIR", "TORCH_HOME", "PYTHONPYCACHEPREFIX", "CUDA_CACHE_PATH", "HF_HOME",
         "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "NUMBA_CACHE_DIR",
-    ):
-        path = Path(os.environ[name]).resolve()
-        assert path.is_dir() and runtime in path.parents
-        assert Path("/tmp") not in path.parents and Path("/root") not in path.parents
+    )
+    setting_vars = ("PYTHONDONTWRITEBYTECODE", "OPENSCENE_DATA_ROOT", "NUPLAN_MAP_VERSION", "GDAL_PAM_ENABLED")
+    for name in (*temp_vars, *runtime_vars, *setting_vars):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("RISKPLANNER_LOG_DATE", "1207")
+    monkeypatch.setattr(sys, "dont_write_bytecode", sys.dont_write_bytecode)
+    monkeypatch.setattr(tempfile, "tempdir", tempfile.tempdir)
+    dataset_root = REPO.parent / "dataset"
+    day_root = REPO / "logs" / "1207"
+    short_tmp = day_root / "tmp"
+    runtime = day_root / "rt" / "calibration"
+
+    def verify_map_setup(root):
+        assert root == dataset_root
+        assert str(REPO) in sys.path
+        assert len(str(short_tmp)) < 60 and short_tmp.is_dir()
+        assert tempfile.gettempdir() == str(short_tmp)
+        assert all(os.environ[name] == str(short_tmp) for name in temp_vars)
+        for name in runtime_vars:
+            path = Path(os.environ[name]).resolve()
+            assert path.is_dir() and runtime in path.parents
+        assert os.environ["OPENSCENE_DATA_ROOT"] == str(dataset_root)
+
+    configure_maps = Mock(side_effect=verify_map_setup)
+    monkeypatch.setattr(cache_builder, "_configure_maps", configure_maps)
+    local_runtime(dataset_root)
+    configure_maps.assert_called_once_with(dataset_root)
     assert os.environ["PYTHONDONTWRITEBYTECODE"] == "1" and sys.dont_write_bytecode
+
+
+@pytest.mark.parametrize("split", ["full_trainval", "trainval"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_calibration_trainval_cli_selects_readable_validation_logs(monkeypatch, split, explicit):
+    from navsim.agents.riskplanner import cache_builder
+    from navsim.agents.surround_perception import dataset, surround_perception_agent
+
+    dataset_root = REPO.parent / "dataset"
+    log_root = dataset_root / "navsim_logs" / "trainval"
+    train = [log_root / f"train-{i:04}.pkl" for i in range(1132)]
+    validation = [log_root / f"val-{i:02}.pkl" for i in range(60)]
+    log_splits = Mock(return_value=(train, validation))
+    monkeypatch.setattr(cache_builder, "full_trainval_log_splits", log_splits)
+    monkeypatch.setattr(calibration, "local_runtime", Mock())
+    monkeypatch.setattr(surround_perception_agent, "read_perception_checkpoint", Mock(return_value=({}, {})))
+    monkeypatch.setattr(surround_perception_agent, "SurroundPerceptionAgent", Mock())
+    monkeypatch.setattr(torch, "set_num_threads", Mock())
+    monkeypatch.setattr(torch, "set_float32_matmul_precision", Mock())
+
+    class DatasetSelected(Exception):
+        pass
+
+    dataset_factory = Mock(side_effect=DatasetSelected)
+    monkeypatch.setattr(dataset, "SurroundDataset", dataset_factory)
+    argv = ["calibrate_surround_perception.py", "--split", split, "--dataset-root", str(dataset_root),
+            "--checkpoint", "frozen.ckpt", "--output", str(REPO / "logs" / "1207" / "rt" / "smoke_full_calib.json"),
+            "--limit", "4", "--device", "cpu", "--precision", "float32"]
+    if explicit:
+        argv += ["--val-log", validation[0].name, "--val-log", validation[1].stem]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(DatasetSelected):
+        calibration.main()
+
+    if explicit:
+        log_splits.assert_not_called()
+    else:
+        log_splits.assert_called_once_with(dataset_root)
+    paths, sensor_path, target_config = dataset_factory.call_args.args
+    assert paths == (validation[:2] if explicit else validation)
+    assert sensor_path == dataset_root / "sensor_blobs" / "trainval"
+    assert target_config.use_bev_semantic
+    assert dataset_factory.call_args.kwargs == {"limit": 4, "readable_only": True}
+
+
+@pytest.mark.parametrize("overridden", [False, True])
+def test_ablation_cli_uses_configured_perception_for_cache_sha(monkeypatch, tmp_path, overridden):
+    from navsim.agents.riskplanner import RiskPlannerConfig, cache_builder
+    from navsim.planning.script import run_riskplanner_ablation as ablation
+
+    perception = tmp_path / "full perception.ckpt"
+    calibration_json = tmp_path / "full perception calibration.json"
+    argv = ["run_riskplanner_ablation.py", "--variant", "M3", "--output-dir", str(tmp_path / "M3")]
+    overrides = {}
+    if overridden:
+        argv += ["--perception-checkpoint", str(perception), "--calibration-json", str(calibration_json)]
+        overrides = {"perception_checkpoint": str(perception), "calibration_json": str(calibration_json)}
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(ablation, "LOGS_ROOT", tmp_path)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(cache_builder, "CachedRiskPlannerDataset",
+                        Mock(return_value=Mock(perception_sha256="cached-sha")))
+    load_perception = Mock(return_value=sentinel.perception)
+    hash_perception = Mock(return_value="configured-sha")
+    monkeypatch.setattr(cache_builder, "load_frozen_perception", load_perception)
+    monkeypatch.setattr(cache_builder, "perception_state_sha256", hash_perception)
+    train = Mock(wraps=ablation._train)
+    monkeypatch.setattr(ablation, "_train", train)
+
+    with pytest.raises(ValueError, match="caches must match the frozen perception checkpoint"):
+        ablation.main()
+
+    args, config, *_ = train.call_args.args
+    assert args.perception_checkpoint == (perception if overridden else None)
+    assert args.calibration_json == (calibration_json if overridden else None)
+    assert config == RiskPlannerConfig.for_variant("M3", **overrides)
+    load_perception.assert_called_once_with(config.perception_checkpoint)
+    hash_perception.assert_called_once_with(sentinel.perception)
+
+
+def test_ablation_pipeline_shell_syntax():
+    subprocess.run(["bash", "-n", str(REPO / "scripts/training/run_riskplanner_m0_m3_pipeline.sh")], check=True)
